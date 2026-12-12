@@ -57,7 +57,7 @@ def fit_gated(model, tokenizer, held_out, args, optimizer):
             print(f"updates={start + 1}-{stop} difficulty={target}")
             batches = training_batches(training_rng, target, args, excluded, seen, tokenizer, schedule, start, stop)
             train(model, batches, args.accumulation, args.learning_rate, optimizer=optimizer,
-                  per_example=True, offset=start)
+                  per_example=True, offset=start, training_cache=args.training_cache)
             schedule.flush()
             predictions = gate_predictions(model, tokenizer, examples, args.latents_per_step, args.max_new_tokens)
             correct = sum(row["correct"] for row in predictions)

@@ -63,7 +63,7 @@ class GatedTests(unittest.TestCase):
                 batch_size=2, accumulation=2, learning_rate=1e-4, max_new_tokens=12,
                 max_digits=4, max_depth=4, latents_per_step=4, placement="mixed",
                 difficulty_start=2, difficulty_end=3, difficulty_epsilon=0.5, accumulator_weight=0.7,
-                curriculum="gated", max_latents=16, coconut=True, model="test",
+                curriculum="gated", max_latents=16, coconut=True, model="test", training_cache=True,
             )
             model, optimizer = Mock(), object()
             results = iter((8, 9, 10, 7))
@@ -80,6 +80,7 @@ class GatedTests(unittest.TestCase):
 
             def run_block(model, batches, accumulation, learning_rate, **kwargs):
                 self.assertIs(kwargs["optimizer"], optimizer)
+                self.assertTrue(kwargs["training_cache"])
                 self.assertEqual(len(list(batches)), min(2, 7 - kwargs["offset"]) * 2)
 
             def save(path):

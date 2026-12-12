@@ -20,6 +20,8 @@ def arguments():
     parser.add_argument("--device", choices=["cpu", "cuda"], default="cpu")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--coconut", action="store_true", help="Train with continuous thought positions")
+    parser.add_argument("--training-cache", action="store_true",
+                        help="Reuse differentiable LFM3 attention and convolution states across latent positions")
     parser.add_argument("--curriculum", choices=["fixed", "continuous", "gated"], default="fixed")
     parser.add_argument("--placement", choices=["mixed", "prefix"], default="mixed")
     parser.add_argument("--gate-interval", type=int, default=50)

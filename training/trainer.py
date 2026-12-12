@@ -7,7 +7,8 @@ from data.dataset import LATENT
 from model.coconut import diagnostics, training_loss
 
 
-def train(model, batches, accumulation: int, learning_rate: float, *, per_example=False, optimizer=None, offset=0):
+def train(model, batches, accumulation: int, learning_rate: float, *, per_example=False,
+          optimizer=None, offset=0, training_cache=False):
     model.train()
     parameters = [p for p in model.parameters() if p.requires_grad]
     if optimizer is None:
@@ -36,7 +37,8 @@ def train(model, batches, accumulation: int, learning_rate: float, *, per_exampl
             tokens += batch["attention_mask"].sum().item()
             latent_count = batch["input_ids"][0].eq(LATENT).sum().item()
             diagnose = latent_count > 0 and not diagnosed
-            loss, thoughts = training_loss(model, batch, targets, latent_count, diagnose, per_example=per_example)
+            loss, thoughts = training_loss(model, batch, targets, latent_count, diagnose,
+                                           per_example=per_example, training_cache=training_cache)
             loss.backward()
             if diagnose:
                 diagnostics(thoughts)

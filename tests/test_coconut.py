@@ -6,7 +6,7 @@ from peft import LoraConfig, get_peft_model
 from transformers import Lfm3Config, Lfm3ForCausalLM
 
 from data.arithmetic import DEPTH, RANGES, Example, split
-from data.dataset import LATENT, collate, encode
+from data.dataset import LATENT, collate, encode, weighted_batch
 from model.coconut import training_loss
 from model.controls import answer_probabilities, score_continuation
 from model.inference import generate
@@ -14,6 +14,7 @@ from model.inference import generate
 
 class CharacterTokenizer:
     eos_token_id = 2
+    pad_token_id = 0
 
     def apply_chat_template(self, messages, **kwargs):
         return list(map(ord, messages[0]["content"] + "<think>"))
@@ -54,16 +55,59 @@ class CoconutTests(unittest.TestCase):
                 self.assertEqual(targets[targets != -100].tolist(), list(map(ord, expected)) + [2])
                 self.assertTrue(batch["attention_mask"][i, :len(prefix)].all())
 
-    def tiny_model(self):
+    def tiny_model(self, sliding_window=256):
         torch.manual_seed(42)
         config = Lfm3Config(
             hidden_size=32, intermediate_size=64, num_hidden_layers=3, head_dim=16,
             num_attention_heads=2, num_key_value_heads=1, vocab_size=256,
             layer_types=["conv", "full_attention", "sliding_attention"],
-            pad_token_id=0, bos_token_id=1, eos_token_id=2,
+            pad_token_id=0, bos_token_id=1, eos_token_id=2, sliding_window=sliding_window,
         )
         adapter = LoraConfig(task_type="CAUSAL_LM", target_modules="all-linear", r=4)
         return get_peft_model(Lfm3ForCausalLM(config), adapter)
+
+    def test_cached_loss_and_gradients_match_full_prefix(self):
+        model = self.tiny_model(sliding_window=5)
+        params = [p for p in model.parameters() if p.requires_grad]
+        for p in params:
+            torch.nn.init.normal_(p, std=0.025)
+        rows = [encode(self.tokenizer, e, hidden, latents_per_step=4)
+                for e, hidden in zip(self.examples, [(0, 1), (1, 3)])]
+        examples, _ = split(42, 2, 0, "easy")
+        cases = [
+            (collate(rows, 0), 8),
+            (weighted_batch(self.tokenizer, examples, (0, 2), 4, 0.7), 8),
+            (weighted_batch(self.tokenizer, examples, (0, 1, 2, 3), 4, 0.7), 16),
+        ]
+        for batch, count in cases:
+            with self.subTest(count=count, weighted="loss_weights" in batch):
+                model.zero_grad(set_to_none=True)
+                loss, thoughts = training_loss(model, batch, 2, count, diagnose=True, per_example=True)
+                loss.backward()
+                gradients = [p.grad for p in params]
+                model.zero_grad(set_to_none=True)
+                cached, states = training_loss(model, batch, 2, count, diagnose=True,
+                                               per_example=True, training_cache=True)
+                cached.backward()
+                torch.testing.assert_close(cached, loss)
+                for h, state in zip(thoughts, states, strict=True):
+                    torch.testing.assert_close(state, h, atol=2e-5, rtol=2e-5)
+                    torch.testing.assert_close(state.grad, h.grad, atol=2e-6, rtol=1e-4)
+                for p, grad in zip(params, gradients):
+                    torch.testing.assert_close(p.grad, grad, atol=2e-6, rtol=1e-4)
+
+    def test_cached_forward_only_visits_new_positions(self):
+        model = self.tiny_model()
+        widths = []
+
+        def record(module, args, kwargs):
+            widths.append(kwargs["inputs_embeds"].size(1))
+
+        row = encode(self.tokenizer, self.examples[0], (0, 2), latents_per_step=4)
+        with model.get_base_model().model.register_forward_pre_hook(record, with_kwargs=True):
+            training_loss(model, collate([row], 0), 1, 8, training_cache=True)
+        self.assertEqual(sum(widths), len(row[0]))
+        self.assertEqual(widths[1:-1], [1, 1, 1, 3, 1, 1, 1])
 
     def test_batched_feedback_and_final_answer_loss(self):
         model = self.tiny_model()

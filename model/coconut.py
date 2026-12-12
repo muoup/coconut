@@ -3,6 +3,7 @@ from torch.nn import functional as F
 from torch.nn.utils.rnn import pad_sequence
 
 from data.dataset import LATENT
+from model.cache import cached_forward
 
 
 def feedback(model, embeddings, positions):
@@ -31,10 +32,11 @@ def rollout(model, prompts: list[torch.Tensor], depth: int) -> list[torch.Tensor
 
 
 def training_loss(model, batch, targets: int, latent_count: int, diagnose: bool = False, *,
-                  per_example: bool = False):
+                  per_example: bool = False, training_cache: bool = False):
     device = model.device
+    base = model.get_base_model()
     ids = batch["input_ids"].to(device, non_blocking=True)
-    inputs = {"attention_mask": batch["attention_mask"].to(device, non_blocking=True)}
+    mask = batch["attention_mask"].to(device, non_blocking=True)
     thoughts = []
     slots = batch["input_ids"] == LATENT
     if not torch.all(slots.sum(dim=1) == latent_count):
@@ -42,19 +44,21 @@ def training_loss(model, batch, targets: int, latent_count: int, diagnose: bool 
     if latent_count:
         positions = slots.nonzero(as_tuple=True)[1].view(len(ids), latent_count)
         embeddings = model.get_input_embeddings()(ids.clamp_min(0))
-        inputs["inputs_embeds"], thoughts = feedback(model, embeddings, positions)
+        if training_cache:
+            hidden, thoughts = cached_forward(base.model, embeddings, positions, mask)
+        else:
+            embeddings, thoughts = feedback(model, embeddings, positions)
+            hidden = base.model(inputs_embeds=embeddings, attention_mask=mask, use_cache=False).last_hidden_state
         if diagnose:
             for thought in thoughts:
                 thought.retain_grad()
     else:
-        inputs["input_ids"] = ids
+        hidden = base.model(input_ids=ids, attention_mask=mask, use_cache=False).last_hidden_state
 
     labels = batch["labels"][:, 1:]
     rows, columns = labels.ne(-100).nonzero(as_tuple=True)
     expected = labels[rows, columns].to(device, non_blocking=True)
     indices = rows.to(device, non_blocking=True), columns.to(device, non_blocking=True)
-    base = model.get_base_model()
-    hidden = base.model(**inputs, use_cache=False).last_hidden_state
     logits = base.lm_head(hidden[indices])
     losses = F.cross_entropy(logits.float(), expected, reduction="none")
     if "loss_weights" in batch:
