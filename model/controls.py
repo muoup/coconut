@@ -4,12 +4,14 @@ from torch.nn.utils.rnn import pad_sequence
 from data.arithmetic import DEPTH
 from data.dataset import prompt_ids
 from model.coconut import rollout
+from model.gate import numeric_answer
 from model.inference import generate, padded_prefixes, prefix_embeddings
 
 
 @torch.inference_mode()
 def compare(model, tokenizer, examples, *, direct_only=False, max_new_tokens: int = 8,
-            batch_size: int = 1, recovery: bool = False, max_digits: int | None = None):
+            batch_size: int = 1, recovery: bool = False, max_digits: int | None = None,
+            latents_per_step: int = 1):
     if not direct_only and len(examples) < 2:
         raise ValueError("Shuffling requires at least two evaluation prompts")
     model.eval()
@@ -21,7 +23,7 @@ def compare(model, tokenizer, examples, *, direct_only=False, max_new_tokens: in
     if not direct_only:
         states = []
         for start in range(0, len(prompts), batch_size):
-            thoughts = rollout(model, prompts[start:start + batch_size], DEPTH)
+            thoughts = rollout(model, prompts[start:start + batch_size], DEPTH * latents_per_step)
             states.extend(torch.stack(thoughts, dim=1).unbind())
         controls["continuous"] = states
         controls["zeroed"] = [torch.zeros_like(state) for state in states]
@@ -35,7 +37,7 @@ def compare(model, tokenizer, examples, *, direct_only=False, max_new_tokens: in
     if max_digits is not None:
         within = {e.prompt for e in examples if all(step.max_digits <= max_digits for step in e.steps)}
     for name, histories in controls.items():
-        correct = invalid = within_correct = 0
+        correct = invalid = within_correct = numeric_correct = 0
         probabilities = []
         for start in range(0, len(prompts), batch_size):
             group = slice(start, start + batch_size)
@@ -45,14 +47,17 @@ def compare(model, tokenizer, examples, *, direct_only=False, max_new_tokens: in
             outputs = generate(model, tokenizer, prefixes, max_new_tokens)
             for output, example in zip(outputs, examples[group]):
                 text = tokenizer.decode(output[:-1], skip_special_tokens=False)
-                if not output or output[-1] != tokenizer.eos_token_id or not text.removeprefix("-").isdigit():
+                complete = bool(output) and output[-1] == tokenizer.eos_token_id
+                if complete and numeric_answer(text) == int(example.answer):
+                    numeric_correct += 1
+                if not complete or not text.removeprefix("-").isdigit():
                     invalid += 1
                 elif text == example.answer:
                     correct += 1
                     if example.prompt in within:
                         within_correct += 1
         probability = torch.cat(probabilities).mean().item()
-        breakdown = ""
+        breakdown = f" numeric_match={numeric_correct}/{len(examples)}"
         if within:
             breakdown += f" within_cap={within_correct}/{len(within)}"
         if max_digits is not None and len(within) < len(examples):
@@ -63,7 +68,7 @@ def compare(model, tokenizer, examples, *, direct_only=False, max_new_tokens: in
     if recovery:
         for name, histories in controls.items():
             for hidden in ([0] if name == "direct" else range(1, DEPTH)):
-                prefixes = [prefix_embeddings(model, tokenizer, prompt, history[:hidden] if hidden else None)
+                prefixes = [prefix_embeddings(model, tokenizer, prompt, history[:hidden * latents_per_step] if hidden else None)
                             for prompt, history in zip(prompts, histories)]
                 recover(model, tokenizer, examples, prefixes, batch_size, hidden,
                         "explicit" if hidden == 0 else name)

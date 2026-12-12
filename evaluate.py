@@ -39,10 +39,15 @@ def evaluate(model, tokenizer, examples, max_new_tokens: int, *, explicit=False)
 
 def held_out_examples(adapter, run, seed, size, level):
     excluded = set()
-    if run.get("curriculum") == "continuous":
-        with (adapter / "schedule.jsonl").open() as stream:
+    if run.get("curriculum") in ("continuous", "gated"):
+        root = adapter.parent if run.get("curriculum") == "gated" and adapter.name.startswith("step-") else adapter
+        with (root / "schedule.jsonl").open() as stream:
             for line in stream:
                 excluded.update(json.loads(line)["prompts"])
+        if run.get("curriculum") == "gated":
+            with (root / "gates.jsonl").open() as stream:
+                for line in stream:
+                    excluded.update(row["prompt"] for row in json.loads(line)["predictions"])
     elif run and level == run["difficulty"]:
         count = run["steps"] * run["batch_size"] * run["accumulation"]
         training, _ = split(run["seed"], count, run["eval_size"], level)
@@ -81,7 +86,8 @@ def main():
                 max_new_tokens=limit if args.adapter else 8,
                 batch_size=16 if args.device == "cuda" else run.get("batch_size", 1),
                 recovery=run.get("curriculum") == "continuous",
-                max_digits=run.get("max_digits") if run.get("curriculum") == "continuous" else None)
+                max_digits=run.get("max_digits") if run.get("curriculum") in ("continuous", "gated") else None,
+                latents_per_step=run.get("latents_per_step", 1))
         if not args.adapter:
             print("explicit", end=" ")
             evaluate(model, tokenizer, examples, limit, explicit=True)

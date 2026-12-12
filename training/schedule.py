@@ -81,16 +81,18 @@ def candidate_plans(rng: Random, progress: float, args):
                      f"with {compression} latents per step and {args.max_digits} digits")
 
 
-def draw_batch(rng, plans, args, excluded, seen):
+def draw_batch(rng, plans, args, excluded, seen, *, size=None):
+    size = args.batch_size if size is None else size
     for plan in plans:
         examples = []
         scores = []
         prompts = set()
-        for attempt in range(256 * args.batch_size):
+        attempts = 2048 if plan.source == "gate" else 256 * size
+        for attempt in range(attempts):
             example = candidate(rng, plan.depth, args.max_digits)
             if example is None or example.prompt in excluded or example.prompt in prompts:
                 continue
-            if example.prompt in seen and attempt < 128 * args.batch_size:
+            if example.prompt in seen and attempt < 128 * size:
                 continue
             score = difficulty(example.steps, plan.hidden, plan.latents_per_step)
             if abs(score - plan.target) > args.difficulty_epsilon:
@@ -98,7 +100,7 @@ def draw_batch(rng, plans, args, excluded, seen):
             examples.append(example)
             scores.append(score)
             prompts.add(example.prompt)
-            if len(examples) == args.batch_size:
+            if len(examples) == size:
                 seen.update(prompts)
                 return plan, examples, scores
 

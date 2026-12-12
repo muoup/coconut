@@ -7,7 +7,7 @@ from data.dataset import LATENT
 from model.coconut import diagnostics, training_loss
 
 
-def train(model, batches, accumulation: int, learning_rate: float, *, per_example=False, optimizer=None):
+def train(model, batches, accumulation: int, learning_rate: float, *, per_example=False, optimizer=None, offset=0):
     model.train()
     parameters = [p for p in model.parameters() if p.requires_grad]
     if optimizer is None:
@@ -21,7 +21,7 @@ def train(model, batches, accumulation: int, learning_rate: float, *, per_exampl
     tokens = 0
     diagnosed = False
     batches = iter(batches)
-    step = 0
+    step = offset
     while group := list(islice(batches, accumulation)):
         step += 1
         if len(group) != accumulation:
@@ -45,10 +45,10 @@ def train(model, batches, accumulation: int, learning_rate: float, *, per_exampl
 
         norm = torch.nn.utils.clip_grad_norm_(parameters, 1.0, error_if_nonfinite=True)
         optimizer.step()
-        if step == 1 or step % 10 == 0:
+        if step == offset + 1 or step % 10 == 0:
             print(f"step={step} loss={loss_sum.item():.4f} grad_norm={norm.item():.4f}")
 
-    if step > 1 and step % 10:
+    if step > offset + 1 and step % 10:
         print(f"step={step} loss={loss_sum.item():.4f} grad_norm={norm.item():.4f}")
     if device.type == "cuda":
         torch.cuda.synchronize()

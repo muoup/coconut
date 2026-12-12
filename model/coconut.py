@@ -57,7 +57,10 @@ def training_loss(model, batch, targets: int, latent_count: int, diagnose: bool 
     hidden = base.model(**inputs, use_cache=False).last_hidden_state
     logits = base.lm_head(hidden[indices])
     losses = F.cross_entropy(logits.float(), expected, reduction="none")
-    if per_example:
+    if "loss_weights" in batch:
+        weights = batch["loss_weights"][:, 1:][rows, columns]
+        losses = losses * weights.to(device, non_blocking=True)
+    elif per_example:
         counts = labels.ne(-100).sum(dim=1)
         losses = losses / counts[rows].to(device, non_blocking=True)
     return losses.sum() / targets, thoughts

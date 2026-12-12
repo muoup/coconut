@@ -28,12 +28,11 @@ def checkpoint(adapter: Path, prompt: str = ""):
     if stage is None:
         stage = DEPTH if run.get("coconut") else 0
     force_answer = stage == DEPTH
-    if run.get("curriculum") == "continuous":
+    if run.get("curriculum") in ("continuous", "gated"):
         expression = re.match(r"Evaluate ([0-9 ()+*-]+)\.", prompt)
-        if expression:
-            operations = len(re.findall(r"[+*-]", expression.group(1)))
-            stage = min(operations, run["max_latents"])
-            force_answer = True
+        operations = len(re.findall(r"[+*-]", expression.group(1))) if expression else DEPTH
+        stage = min(operations * run.get("latents_per_step", 1), run["max_latents"])
+        force_answer = True
     source = run.get("model") or config.get("base_model_name_or_path")
     return source, stage, force_answer, run.get("max_new_tokens", 8)
 

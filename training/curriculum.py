@@ -2,6 +2,7 @@ import torch
 
 from data.arithmetic import DEPTH
 from data.dataset import collate, encode
+from training.gated import fit_gated
 from training.schedule import continuous_batches
 from training.trainer import train
 
@@ -9,6 +10,8 @@ from training.trainer import train
 def fit(model, tokenizer, examples, held_out, args):
     parameters = [p for p in model.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(parameters, lr=args.learning_rate, fused=model.device.type == "cuda")
+    if args.curriculum == "gated":
+        return fit_gated(model, tokenizer, held_out, args, optimizer)
     if args.curriculum == "continuous":
         batches = continuous_batches(tokenizer, held_out, args)
         train(model, batches, args.accumulation, args.learning_rate, per_example=True, optimizer=optimizer)
