@@ -2,10 +2,11 @@ from time import perf_counter
 
 import torch
 
+from data.dataset import LATENT
 from model.coconut import diagnostics, training_loss
 
 
-def train(model, batches, accumulation: int, learning_rate: float, *, stage=0, optimizer=None):
+def train(model, batches, accumulation: int, learning_rate: float, *, per_example=False, optimizer=None):
     model.train()
     parameters = [p for p in model.parameters() if p.requires_grad]
     if optimizer is None:
@@ -17,18 +18,24 @@ def train(model, batches, accumulation: int, learning_rate: float, *, stage=0, o
 
     start = perf_counter()
     tokens = 0
+    diagnosed = False
     for step in range(1, len(batches) // accumulation + 1):
         group = batches[(step - 1) * accumulation:step * accumulation]
-        targets = sum(batch["labels"].ne(-100).sum().item() for batch in group)
+        if per_example:
+            targets = sum(len(batch["labels"]) for batch in group)
+        else:
+            targets = sum(batch["labels"].ne(-100).sum().item() for batch in group)
         optimizer.zero_grad(set_to_none=True)
         loss_sum = 0.0
-        for index, batch in enumerate(group):
+        for batch in group:
             tokens += batch["attention_mask"].sum().item()
-            diagnose = stage > 0 and step == 1 and index == 0
-            loss, thoughts = training_loss(model, batch, targets, stage, diagnose)
+            latent_count = batch["input_ids"][0].eq(LATENT).sum().item()
+            diagnose = latent_count > 0 and not diagnosed
+            loss, thoughts = training_loss(model, batch, targets, latent_count, diagnose, per_example=per_example)
             loss.backward()
             if diagnose:
                 diagnostics(thoughts)
+                diagnosed = True
             loss_sum += loss.detach()
 
         norm = torch.nn.utils.clip_grad_norm_(parameters, 1.0, error_if_nonfinite=True)

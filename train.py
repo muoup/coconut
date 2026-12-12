@@ -6,7 +6,7 @@ import torch
 from peft import LoraConfig, PeftModel, TaskType, get_peft_model
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-from data.arithmetic import RANGES, split
+from data.arithmetic import DEPTH, RANGES, split
 from data.dataset import prompt_ids
 from evaluate import evaluate
 from model.controls import compare
@@ -18,11 +18,16 @@ def arguments():
     parser.add_argument("--model", default="LiquidAI/LFM3-1.7B")
     parser.add_argument("--device", choices=["cpu", "cuda"], default="cpu")
     parser.add_argument("--output", type=Path)
-    parser.add_argument("--coconut", action="store_true", help="Replace four arithmetic steps one at a time")
-    parser.add_argument("--difficulty", choices=RANGES)
+    parser.add_argument("--coconut", action="store_true", help="Train with continuous thought positions")
+    parser.add_argument("--curriculum", choices=["fixed", "continuous"], default="fixed")
+    parser.add_argument("--max-depth", type=int, default=6)
+    parser.add_argument("--max-latents", type=int, default=8)
+    parser.add_argument("--explicit-fraction", type=float, default=0.15)
+    parser.add_argument("--replay-fraction", type=float, default=0.15)
+    parser.add_argument("--difficulty", choices=RANGES, help="Benchmark difficulty, also training difficulty for fixed stages")
     parser.add_argument("--epochs-per-stage", type=int, default=1)
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--steps", type=int, help="Optimizer updates per epoch per stage")
+    parser.add_argument("--steps", type=int, help="Total continuous updates, or updates per fixed-stage epoch")
     parser.add_argument("--batch-size", type=int)
     parser.add_argument("--accumulation", type=int)
     parser.add_argument("--learning-rate", type=float, default=1e-4)
@@ -31,7 +36,17 @@ def arguments():
     args = parser.parse_args()
     if args.difficulty and not args.coconut:
         parser.error("--difficulty requires --coconut")
-    if args.coconut:
+    if args.curriculum == "continuous":
+        if not args.coconut or args.epochs_per_stage != 1:
+            parser.error("Continuous training requires --coconut and uses --steps without repeated epochs")
+        if args.max_depth < DEPTH or args.max_latents < args.max_depth:
+            parser.error("Continuous training requires max-latents >= max-depth >= 4")
+        if not (0 <= args.explicit_fraction and 0 <= args.replay_fraction
+                and args.explicit_fraction + args.replay_fraction < 1):
+            parser.error("Explicit and replay fractions must be nonnegative and sum to less than one")
+        args.difficulty = args.difficulty or "medium"
+        defaults = dict(steps=400, batch_size=4, accumulation=2, eval_size=128, max_new_tokens=12)
+    elif args.coconut:
         args.difficulty = args.difficulty or "medium"
         defaults = dict(steps=8, batch_size=1, accumulation=4, eval_size=16, max_new_tokens=8)
     else:
@@ -62,6 +77,8 @@ def main():
     torch.manual_seed(args.seed)
     tokenizer = AutoTokenizer.from_pretrained(args.model)
     size = args.steps * args.batch_size * args.accumulation
+    if args.curriculum == "continuous":
+        size = 0
     training, held_out = split(args.seed, size, args.eval_size, args.difficulty)
     dtype = torch.float32 if args.device == "cpu" else torch.bfloat16
     base = AutoModelForCausalLM.from_pretrained(args.model, dtype=dtype).to(args.device)
@@ -77,7 +94,7 @@ def main():
     before = probe(model, prompt)
     args.output.mkdir(parents=True)
     (args.output / "run.json").write_text(json.dumps(vars(args), indent=2, default=str) + "\n")
-    fit(model, tokenizer, training, args)
+    fit(model, tokenizer, training, held_out, args)
     after = probe(model, prompt)
     if torch.equal(before, after):
         raise RuntimeError("Training did not change the probe logits")
@@ -87,7 +104,9 @@ def main():
     torch.testing.assert_close(probe(reloaded, prompt), after)
     print(f"Verified reloaded adapter at {args.output}")
     if args.coconut:
-        compare(reloaded, tokenizer, held_out, max_new_tokens=args.max_new_tokens)
+        compare(reloaded, tokenizer, held_out, max_new_tokens=args.max_new_tokens,
+                batch_size=16 if args.device == "cuda" else args.batch_size,
+                recovery=args.curriculum == "continuous")
     else:
         evaluate(reloaded, tokenizer, held_out, args.max_new_tokens)
 

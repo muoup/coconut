@@ -20,12 +20,15 @@ def prompt_ids(tokenizer, prompt: str) -> list[int]:
     )
 
 
-def encode(tokenizer, example: Example, stage: int | None = None) -> tuple[torch.Tensor, int]:
+def encode(tokenizer, example: Example, stage: int | None = None, *,
+           latents_per_step: int = 1) -> tuple[torch.Tensor, int]:
     prefix = prompt_ids(tokenizer, example.prompt)
     if stage is not None:
         if not 0 <= stage <= len(example.steps):
             raise ValueError("Stage exceeds available reasoning steps")
-        prefix += [LATENT] * stage
+        if latents_per_step < 1:
+            raise ValueError("Latents per step must be positive")
+        prefix += [LATENT] * (stage * latents_per_step)
         steps = "\n".join(example.steps[stage:])
         reasoning = tokenizer.encode(steps, add_special_tokens=False)
         boundary = answer_prefix(tokenizer)

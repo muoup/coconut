@@ -15,13 +15,13 @@ RANGES = {"easy": (1, 9), "medium": (10, 49), "hard": (50, 99)}
 DEPTH = 4
 
 
-def problem(rng: Random, depth: int, difficulty: str | None = None) -> Example:
+def problem(rng: Random, depth: int, difficulty: str | None = None, *, weights=None) -> Example:
     bounds = RANGES[difficulty] if difficulty else (1, 9)
     value = rng.randint(*bounds) if difficulty else rng.randint(1, 99)
     expression = str(value)
     steps = []
     for i in range(depth):
-        symbol, operation = rng.choice(OPERATIONS)
+        symbol, operation = rng.choice(OPERATIONS) if weights is None else rng.choices(OPERATIONS, weights)[0]
         operand = rng.randint(*bounds)
         if i:
             expression = f"({expression})"

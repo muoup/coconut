@@ -31,11 +31,20 @@ class InferenceTests(unittest.TestCase):
             stage.mkdir()
             for folder in (root, stage):
                 (folder / "adapter_config.json").write_text('{"base_model_name_or_path":"base"}')
-            self.assertEqual(checkpoint(root), ("base", 0, 8))
+            self.assertEqual(checkpoint(root), ("base", 0, False, 8))
             run = {"coconut": True, "model": "local", "max_new_tokens": 12}
             (root / "run.json").write_text(json.dumps(run))
-            self.assertEqual(checkpoint(root), ("local", 4, 12))
-            self.assertEqual(checkpoint(stage), ("local", 2, 12))
+            self.assertEqual(checkpoint(root), ("local", 4, True, 12))
+            self.assertEqual(checkpoint(stage), ("local", 2, False, 12))
+
+    def test_continuous_adapter_uses_one_position_per_operation(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "adapter_config.json").write_text("{}")
+            run = {"coconut": True, "model": "local", "curriculum": "continuous", "max_latents": 8}
+            (root / "run.json").write_text(json.dumps(run))
+            self.assertEqual(checkpoint(root, "Evaluate (17 - 3) * 5."), ("local", 2, True, 8))
+            self.assertEqual(checkpoint(root, "Unstructured prompt"), ("local", 4, True, 8))
 
     def test_latent_history_and_answer_boundary_are_independent(self):
         class Model:

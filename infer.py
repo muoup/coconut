@@ -15,7 +15,7 @@ from model.coconut import rollout
 from model.inference import generate, load_model, prefix_embeddings
 
 
-def checkpoint(adapter: Path):
+def checkpoint(adapter: Path, prompt: str = ""):
     config = json.loads((adapter / "adapter_config.json").read_text())
     metadata = adapter / "run.json"
     stage = None
@@ -27,8 +27,15 @@ def checkpoint(adapter: Path):
     run = json.loads(metadata.read_text()) if metadata.exists() else {}
     if stage is None:
         stage = DEPTH if run.get("coconut") else 0
+    force_answer = stage == DEPTH
+    if run.get("curriculum") == "continuous":
+        expression = re.match(r"Evaluate ([0-9 ()+*-]+)\.", prompt)
+        if expression:
+            operations = len(re.findall(r"[+*-]", expression.group(1)))
+            stage = min(operations, run["max_latents"])
+            force_answer = stage == operations
     source = run.get("model") or config.get("base_model_name_or_path")
-    return source, stage, run.get("max_new_tokens", 8)
+    return source, stage, force_answer, run.get("max_new_tokens", 8)
 
 
 @torch.inference_mode()
@@ -36,8 +43,8 @@ def respond(model, tokenizer, prompt, depth, force_answer, limit):
     ids = torch.tensor(prompt_ids(tokenizer, prompt), device=model.device)
     history = torch.cat(rollout(model, [ids], depth)) if depth else None
     prefix = prefix_embeddings(model, tokenizer, ids, history, force_answer=force_answer)
-    output = generate(model, prefix, limit)
-    complete = output[-1].item() == tokenizer.eos_token_id
+    output = generate(model, tokenizer, [prefix], limit)[0]
+    complete = output[-1] == tokenizer.eos_token_id
     if complete:
         output = output[:-1]
     return tokenizer.decode(output, skip_special_tokens=False), len(output), complete
@@ -66,7 +73,7 @@ def main():
     if args.max_new_tokens is not None and args.max_new_tokens < 1:
         parser.error("--max-new-tokens must be positive")
     try:
-        source, stage, answer_limit = checkpoint(args.adapter)
+        source, stage, force_answer, answer_limit = checkpoint(args.adapter, args.prompt)
     except (OSError, ValueError) as error:
         parser.error(str(error))
     source = args.model or source
@@ -75,7 +82,8 @@ def main():
     if not Path(source).exists() and (Path(__file__).parent / source).exists():
         source = str(Path(__file__).parent / source)
     depth = stage if args.mode == "auto" else 0
-    force_answer = depth == DEPTH or args.mode == "direct"
+    if args.mode != "auto":
+        force_answer = args.mode == "direct"
     limit = args.max_new_tokens or (answer_limit if force_answer else 256)
     logging.getLogger("transformers.integrations.hub_kernels").setLevel(logging.ERROR)
     warnings.filterwarnings("ignore", category=UserWarning, module=r"torch(\.|$)")

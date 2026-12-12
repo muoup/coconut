@@ -21,8 +21,8 @@ def evaluate(model, tokenizer, examples, max_new_tokens: int, *, explicit=False)
         ids = prompt_ids(tokenizer, example.prompt)
         prompt = torch.tensor(ids, device=model.device)
         prefix = prefix_embeddings(model, tokenizer, prompt)
-        output = generate(model, prefix, max_new_tokens)
-        if output[-1].item() != tokenizer.eos_token_id:
+        output = generate(model, tokenizer, [prefix], max_new_tokens)[0]
+        if output[-1] != tokenizer.eos_token_id:
             truncated += 1
             continue
         text = tokenizer.decode(output[:-1], skip_special_tokens=False)
@@ -35,6 +35,20 @@ def evaluate(model, tokenizer, examples, max_new_tokens: int, *, explicit=False)
             correct += 1
     print(f"exact_match={correct}/{len(examples)} truncated={truncated} malformed={malformed}")
     return correct / len(examples)
+
+
+def held_out_examples(adapter, run, seed, size, level):
+    excluded = set()
+    if run.get("curriculum") == "continuous":
+        with (adapter / "schedule.jsonl").open() as stream:
+            for line in stream:
+                excluded.update(json.loads(line)["prompts"])
+    elif run and level == run["difficulty"]:
+        count = run["steps"] * run["batch_size"] * run["accumulation"]
+        training, _ = split(run["seed"], count, run["eval_size"], level)
+        excluded = {example.prompt for example in training}
+    _, candidates = split(seed, 0, size + len(excluded), level)
+    return [e for e in candidates if e.prompt not in excluded][:size]
 
 
 def main():
@@ -62,15 +76,11 @@ def main():
     difficulty = args.difficulty or run.get("difficulty")
     for level in ([difficulty] if difficulty else RANGES):
         print(f"difficulty={level}")
-        excluded = set()
-        if run and level == run["difficulty"]:
-            count = run["steps"] * run["batch_size"] * run["accumulation"]
-            training, _ = split(run["seed"], count, run["eval_size"], level)
-            excluded = {example.prompt for example in training}
-        _, candidates = split(seed, 0, size + len(excluded), level)
-        examples = [e for e in candidates if e.prompt not in excluded][:size]
+        examples = held_out_examples(args.adapter, run, seed, size, level)
         compare(model, tokenizer, examples, direct_only=not args.adapter,
-                max_new_tokens=limit if args.adapter else 8)
+                max_new_tokens=limit if args.adapter else 8,
+                batch_size=16 if args.device == "cuda" else run.get("batch_size", 1),
+                recovery=run.get("curriculum") == "continuous")
         if not args.adapter:
             print("explicit", end=" ")
             evaluate(model, tokenizer, examples, limit, explicit=True)

@@ -8,7 +8,8 @@ from transformers import Lfm3Config, Lfm3ForCausalLM
 from data.arithmetic import DEPTH, RANGES, Example, split
 from data.dataset import LATENT, collate, encode
 from model.coconut import training_loss
-from model.controls import answer_probability
+from model.controls import answer_probabilities, score_continuation
+from model.inference import generate
 
 
 class CharacterTokenizer:
@@ -53,7 +54,7 @@ class CoconutTests(unittest.TestCase):
                 self.assertEqual(targets[targets != -100].tolist(), list(map(ord, expected)) + [2])
                 self.assertTrue(batch["attention_mask"][i, :len(prefix)].all())
 
-    def test_batched_feedback_and_final_answer_loss(self):
+    def tiny_model(self):
         torch.manual_seed(42)
         config = Lfm3Config(
             hidden_size=32, intermediate_size=64, num_hidden_layers=3, head_dim=16,
@@ -62,7 +63,10 @@ class CoconutTests(unittest.TestCase):
             pad_token_id=0, bos_token_id=1, eos_token_id=2,
         )
         adapter = LoraConfig(task_type="CAUSAL_LM", target_modules="all-linear", r=4)
-        model = get_peft_model(Lfm3ForCausalLM(config), adapter)
+        return get_peft_model(Lfm3ForCausalLM(config), adapter)
+
+    def test_batched_feedback_and_final_answer_loss(self):
+        model = self.tiny_model()
         rows = [encode(self.tokenizer, e, DEPTH) for e in self.examples]
         batch = collate(rows, 0)
         targets = batch["labels"].ne(-100).sum().item()
@@ -85,5 +89,62 @@ class CoconutTests(unittest.TestCase):
                     torch.testing.assert_close(h[i], state, atol=2e-5, rtol=2e-5)
                     prefix = torch.cat((prefix, state[None]))
                 prefix = torch.cat((prefix, embed(tokens[offset + DEPTH:start])))
-                log_probability += answer_probability(model, prefix, tokens[start:]).log()
+                log_probability += answer_probabilities(model, [prefix], [tokens[start:]])[0].log()
             torch.testing.assert_close(loss, -log_probability / targets)
+
+    def test_compression_changes_slots_independently_of_hidden_equations(self):
+        for count in (1, 2, 4):
+            tokens, start = encode(self.tokenizer, self.examples[0], 2, latents_per_step=count)
+            self.assertEqual(tokens.eq(LATENT).sum().item(), 2 * count)
+            self.assertEqual(tokens[start:-1].tolist(), list(map(ord, "c\nd</think>Answer: -42")))
+
+    def test_weighted_targets_match_average_of_individual_losses(self):
+        model = self.tiny_model()
+        rows = [encode(self.tokenizer, self.examples[0], 0), encode(self.tokenizer, self.examples[1], 4)]
+        losses = []
+        for row, count in zip(rows, (0, 4)):
+            batch = collate([row], 0)
+            weighted, _ = training_loss(model, batch, 2, count, per_example=True)
+            unweighted, _ = training_loss(model, batch, len(row[0]) - row[1], count)
+            losses.append((weighted, unweighted))
+        torch.testing.assert_close(sum(w for w, _ in losses), sum(u for _, u in losses) / 2)
+
+    def test_sparse_projection_matches_full_lm_loss_and_gradients(self):
+        model = self.tiny_model()
+        rows = [encode(self.tokenizer, e, 0) for e in self.examples]
+        batch = collate(rows, 0)
+        count = batch["labels"].ne(-100).sum().item()
+        original = model(**batch, use_cache=False).loss
+        original.backward()
+        params = [p for p in model.parameters() if p.requires_grad]
+        gradients = [p.grad.clone() for p in params]
+        model.zero_grad(set_to_none=True)
+        loss, _ = training_loss(model, batch, count, 0)
+        loss.backward()
+        torch.testing.assert_close(original, loss)
+        for param, grad in zip(params, gradients):
+            torch.testing.assert_close(param.grad, grad, atol=2e-6, rtol=1e-4)
+
+    @torch.inference_mode()
+    def test_batched_evaluation_matches_single_examples(self):
+        model = self.tiny_model().eval()
+        prefixes = [torch.randn(n, 32) for n in (7, 12)]
+        expected = [torch.tensor([4, 2]), torch.tensor([6, 7, 8, 2])]
+        probabilities = answer_probabilities(model, prefixes, expected)
+        outputs = generate(model, self.tokenizer, prefixes, 6)
+        for i, prefix in enumerate(prefixes):
+            single = answer_probabilities(model, [prefix], [expected[i]])[0]
+            torch.testing.assert_close(probabilities[i].log(), single.log())
+            self.assertEqual(outputs[i], generate(model, self.tokenizer, [prefix], 6)[0])
+
+    def test_recovery_distinguishes_accumulator_equation_and_answer(self):
+        example = Example("A", ("2 - 7 = -5", "-5 * 2 = -10", "-10 + 6 = -4"), "-4")
+        cases = [
+            ("-5 * 2 = -10\n-10 + 6 = -4</think>Answer: -4", (True, True, True)),
+            ("-5 * 2 = -12\n", (True, False, False)),
+            ("-50 * 2 = -100\n", (False, False, False)),
+            ("-5 * 2 = -10", (True, False, False)),
+            ("</think>Answer: -4", (False, False, True)),
+        ]
+        for text, expected in cases:
+            self.assertEqual(score_continuation(text, example, 1), expected)
