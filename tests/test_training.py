@@ -19,7 +19,8 @@ class TrainingTests(unittest.TestCase):
         self.assertEqual(len({e.prompt for e in large + held_out}), 272)
 
     def test_labels_exclude_prompt_and_padding(self):
-        batch = collate([(torch.tensor([1, 2, 3, 4]), 2), (torch.tensor([5, 6]), 1)], 0)
+        batch = collate([(torch.tensor([1, 2, 3, 4]), torch.tensor([-100, -100, 3, 4])),
+                         (torch.tensor([5, 6]), torch.tensor([-100, 6]))], 0)
         self.assertEqual(batch["attention_mask"].tolist(), [[1, 1, 1, 1], [1, 1, 0, 0]])
         self.assertEqual(batch["labels"].tolist(), [[-100, -100, 3, 4], [-100, 6, -100, -100]])
 
@@ -41,7 +42,12 @@ class TrainingTests(unittest.TestCase):
         adapter = LoraConfig(task_type="CAUSAL_LM", target_modules="all-linear", r=4)
         model = get_peft_model(Lfm3ForCausalLM(config), adapter)
         accumulated = deepcopy(model)
-        rows = [(torch.randint(3, 256, (n,)), 3) for n in (8, 15, 9, 12)]
+        rows = []
+        for n in (8, 15, 9, 12):
+            tokens = torch.randint(3, 256, (n,))
+            labels = tokens.clone()
+            labels[:3] = -100
+            rows.append((tokens, labels))
         train(model, [collate(rows, 0)], 1, 1e-4)
         train(accumulated, [collate(rows[:2], 0), collate(rows[2:], 0)], 2, 1e-4)
         for full, partial in zip(model.parameters(), accumulated.parameters(), strict=True):

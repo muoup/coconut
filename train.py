@@ -1,5 +1,6 @@
 import argparse
 import json
+import math
 from pathlib import Path
 
 import torch
@@ -20,6 +21,11 @@ def arguments():
     parser.add_argument("--output", type=Path)
     parser.add_argument("--coconut", action="store_true", help="Train with continuous thought positions")
     parser.add_argument("--curriculum", choices=["fixed", "continuous"], default="fixed")
+    parser.add_argument("--placement", choices=["mixed", "prefix"], default="mixed")
+    parser.add_argument("--max-digits", type=int, default=3)
+    parser.add_argument("--difficulty-start", type=float, default=1.0)
+    parser.add_argument("--difficulty-end", type=float, default=8.0)
+    parser.add_argument("--difficulty-epsilon", type=float, default=1.5)
     parser.add_argument("--max-depth", type=int, default=6)
     parser.add_argument("--max-latents", type=int, default=8)
     parser.add_argument("--explicit-fraction", type=float, default=0.15)
@@ -39,13 +45,19 @@ def arguments():
     if args.curriculum == "continuous":
         if not args.coconut or args.epochs_per_stage != 1:
             parser.error("Continuous training requires --coconut and uses --steps without repeated epochs")
+        if args.max_digits < 1:
+            parser.error("Maximum digits must be positive")
+        if not all(map(math.isfinite, (args.difficulty_start, args.difficulty_end, args.difficulty_epsilon))):
+            parser.error("Difficulty settings must be finite")
+        if args.difficulty_start > args.difficulty_end or args.difficulty_epsilon < 0:
+            parser.error("Difficulty must be nondecreasing with nonnegative epsilon")
         if args.max_depth < DEPTH or args.max_latents < args.max_depth:
             parser.error("Continuous training requires max-latents >= max-depth >= 4")
         if not (0 <= args.explicit_fraction and 0 <= args.replay_fraction
                 and args.explicit_fraction + args.replay_fraction < 1):
             parser.error("Explicit and replay fractions must be nonnegative and sum to less than one")
         args.difficulty = args.difficulty or "medium"
-        defaults = dict(steps=400, batch_size=4, accumulation=2, eval_size=128, max_new_tokens=12)
+        defaults = dict(steps=800, batch_size=4, accumulation=2, eval_size=128, max_new_tokens=12)
     elif args.coconut:
         args.difficulty = args.difficulty or "medium"
         defaults = dict(steps=8, batch_size=1, accumulation=4, eval_size=16, max_new_tokens=8)
@@ -106,7 +118,8 @@ def main():
     if args.coconut:
         compare(reloaded, tokenizer, held_out, max_new_tokens=args.max_new_tokens,
                 batch_size=16 if args.device == "cuda" else args.batch_size,
-                recovery=args.curriculum == "continuous")
+                recovery=args.curriculum == "continuous",
+                max_digits=args.max_digits if args.curriculum == "continuous" else None)
     else:
         evaluate(reloaded, tokenizer, held_out, args.max_new_tokens)
 

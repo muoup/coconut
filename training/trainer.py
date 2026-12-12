@@ -1,3 +1,4 @@
+from itertools import islice
 from time import perf_counter
 
 import torch
@@ -19,8 +20,12 @@ def train(model, batches, accumulation: int, learning_rate: float, *, per_exampl
     start = perf_counter()
     tokens = 0
     diagnosed = False
-    for step in range(1, len(batches) // accumulation + 1):
-        group = batches[(step - 1) * accumulation:step * accumulation]
+    batches = iter(batches)
+    step = 0
+    while group := list(islice(batches, accumulation)):
+        step += 1
+        if len(group) != accumulation:
+            raise ValueError("Incomplete gradient accumulation group")
         if per_example:
             targets = sum(len(batch["labels"]) for batch in group)
         else:
@@ -40,9 +45,11 @@ def train(model, batches, accumulation: int, learning_rate: float, *, per_exampl
 
         norm = torch.nn.utils.clip_grad_norm_(parameters, 1.0, error_if_nonfinite=True)
         optimizer.step()
-        if step == 1 or step % 10 == 0 or step * accumulation == len(batches):
+        if step == 1 or step % 10 == 0:
             print(f"step={step} loss={loss_sum.item():.4f} grad_norm={norm.item():.4f}")
 
+    if step > 1 and step % 10:
+        print(f"step={step} loss={loss_sum.item():.4f} grad_norm={norm.item():.4f}")
     if device.type == "cuda":
         torch.cuda.synchronize()
         print(f"peak_vram={torch.cuda.max_memory_allocated() / 2**30:.2f} GiB")

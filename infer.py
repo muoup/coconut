@@ -33,7 +33,7 @@ def checkpoint(adapter: Path, prompt: str = ""):
         if expression:
             operations = len(re.findall(r"[+*-]", expression.group(1)))
             stage = min(operations, run["max_latents"])
-            force_answer = stage == operations
+            force_answer = True
     source = run.get("model") or config.get("base_model_name_or_path")
     return source, stage, force_answer, run.get("max_new_tokens", 8)
 

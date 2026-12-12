@@ -38,7 +38,7 @@ class CoconutTests(unittest.TestCase):
                 operands = list(map(int, re.findall(r"\d+", example.prompt)))
                 self.assertEqual(len(operands), DEPTH + 1)
                 self.assertTrue(all(low <= n <= high for n in operands))
-                self.assertEqual(example.steps[-1].split()[-1], example.answer)
+                self.assertEqual(str(example.steps[-1].result), example.answer)
 
     def test_curriculum_replaces_whole_steps_and_masks_forced_prefix(self):
         for stage in range(DEPTH + 1):
@@ -79,7 +79,8 @@ class CoconutTests(unittest.TestCase):
         with torch.no_grad():
             log_probability = 0
             embed = model.get_input_embeddings()
-            for i, (tokens, start) in enumerate(rows):
+            for i, (tokens, labels) in enumerate(rows):
+                start = labels.ne(-100).nonzero()[0].item()
                 offset = tokens.tolist().index(LATENT)
                 prefix = embed(tokens[:offset])
                 for h in thoughts:
@@ -94,9 +95,9 @@ class CoconutTests(unittest.TestCase):
 
     def test_compression_changes_slots_independently_of_hidden_equations(self):
         for count in (1, 2, 4):
-            tokens, start = encode(self.tokenizer, self.examples[0], 2, latents_per_step=count)
+            tokens, labels = encode(self.tokenizer, self.examples[0], 2, latents_per_step=count)
             self.assertEqual(tokens.eq(LATENT).sum().item(), 2 * count)
-            self.assertEqual(tokens[start:-1].tolist(), list(map(ord, "c\nd</think>Answer: -42")))
+            self.assertEqual(labels[labels != -100][:-1].tolist(), list(map(ord, "c\nd</think>Answer: -42")))
 
     def test_weighted_targets_match_average_of_individual_losses(self):
         model = self.tiny_model()
@@ -105,7 +106,7 @@ class CoconutTests(unittest.TestCase):
         for row, count in zip(rows, (0, 4)):
             batch = collate([row], 0)
             weighted, _ = training_loss(model, batch, 2, count, per_example=True)
-            unweighted, _ = training_loss(model, batch, len(row[0]) - row[1], count)
+            unweighted, _ = training_loss(model, batch, row[1].ne(-100).sum().item(), count)
             losses.append((weighted, unweighted))
         torch.testing.assert_close(sum(w for w, _ in losses), sum(u for _, u in losses) / 2)
 
@@ -148,3 +149,45 @@ class CoconutTests(unittest.TestCase):
         ]
         for text, expected in cases:
             self.assertEqual(score_continuation(text, example, 1), expected)
+
+    def test_interleaved_labels_and_forced_suffix(self):
+        cases = [
+            ((0, 2), "b\nd</think>Answer: -42"),
+            ((1, 3), "a\nc\n-42"),
+            ((2, 3), "a\nb\n-42"),
+        ]
+        for hidden, expected in cases:
+            tokens, labels = encode(self.tokenizer, self.examples[0], hidden, latents_per_step=2)
+            self.assertEqual(tokens.eq(LATENT).sum().item(), 4)
+            self.assertTrue(labels[tokens == LATENT].eq(-100).all())
+            self.assertEqual(labels[labels != -100].tolist(), list(map(ord, expected)) + [2])
+
+    def test_interleaved_feedback_matches_incremental_forward(self):
+        model = self.tiny_model()
+        rows = [encode(self.tokenizer, e, hidden, latents_per_step=2)
+                for e, hidden in zip(self.examples, [(0, 2), (1, 3)])]
+        batch = collate(rows, 0)
+        targets = batch["labels"].ne(-100).sum().item()
+        loss, thoughts = training_loss(model, batch, targets, 4, diagnose=True)
+        loss.backward()
+        for h in thoughts:
+            self.assertTrue(torch.isfinite(h.grad).all())
+            self.assertTrue(h.grad.norm(dim=-1).gt(0).all())
+
+        with torch.no_grad():
+            reference = 0
+            for i, (tokens, labels) in enumerate(rows):
+                parts = []
+                j = 0
+                for token in tokens:
+                    if token == LATENT:
+                        prefix = torch.stack(parts)[None]
+                        state = model.get_base_model().model(inputs_embeds=prefix, use_cache=False).last_hidden_state[0, -1]
+                        torch.testing.assert_close(thoughts[j][i], state, atol=2e-5, rtol=2e-5)
+                        j += 1
+                        parts.append(state)
+                    else:
+                        parts.append(model.get_input_embeddings()(token))
+                output = model(inputs_embeds=torch.stack(parts)[None], labels=labels[None], use_cache=False)
+                reference += output.loss * labels.ne(-100).sum()
+            torch.testing.assert_close(loss, reference / targets)

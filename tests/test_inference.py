@@ -44,6 +44,8 @@ class InferenceTests(unittest.TestCase):
             run = {"coconut": True, "model": "local", "curriculum": "continuous", "max_latents": 8}
             (root / "run.json").write_text(json.dumps(run))
             self.assertEqual(checkpoint(root, "Evaluate (17 - 3) * 5."), ("local", 2, True, 8))
+            self.assertEqual(checkpoint(root, "Evaluate 1 + 2 + 3 + 4 + 5 + 6 + 7 + 8 + 9 + 10."),
+                             ("local", 8, True, 8))
             self.assertEqual(checkpoint(root, "Unstructured prompt"), ("local", 4, True, 8))
 
     def test_latent_history_and_answer_boundary_are_independent(self):

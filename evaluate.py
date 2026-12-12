@@ -80,7 +80,8 @@ def main():
         compare(model, tokenizer, examples, direct_only=not args.adapter,
                 max_new_tokens=limit if args.adapter else 8,
                 batch_size=16 if args.device == "cuda" else run.get("batch_size", 1),
-                recovery=run.get("curriculum") == "continuous")
+                recovery=run.get("curriculum") == "continuous",
+                max_digits=run.get("max_digits") if run.get("curriculum") == "continuous" else None)
         if not args.adapter:
             print("explicit", end=" ")
             evaluate(model, tokenizer, examples, limit, explicit=True)

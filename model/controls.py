@@ -9,7 +9,7 @@ from model.inference import generate, padded_prefixes, prefix_embeddings
 
 @torch.inference_mode()
 def compare(model, tokenizer, examples, *, direct_only=False, max_new_tokens: int = 8,
-            batch_size: int = 1, recovery: bool = False):
+            batch_size: int = 1, recovery: bool = False, max_digits: int | None = None):
     if not direct_only and len(examples) < 2:
         raise ValueError("Shuffling requires at least two evaluation prompts")
     model.eval()
@@ -31,8 +31,11 @@ def compare(model, tokenizer, examples, *, direct_only=False, max_new_tokens: in
         torch.tensor(tokenizer.encode(e.answer, add_special_tokens=False) + [tokenizer.eos_token_id],
                      device=model.device) for e in examples
     ]
+    within = set()
+    if max_digits is not None:
+        within = {e.prompt for e in examples if all(step.max_digits <= max_digits for step in e.steps)}
     for name, histories in controls.items():
-        correct = invalid = 0
+        correct = invalid = within_correct = 0
         probabilities = []
         for start in range(0, len(prompts), batch_size):
             group = slice(start, start + batch_size)
@@ -46,9 +49,16 @@ def compare(model, tokenizer, examples, *, direct_only=False, max_new_tokens: in
                     invalid += 1
                 elif text == example.answer:
                     correct += 1
+                    if example.prompt in within:
+                        within_correct += 1
         probability = torch.cat(probabilities).mean().item()
+        breakdown = ""
+        if within:
+            breakdown += f" within_cap={within_correct}/{len(within)}"
+        if max_digits is not None and len(within) < len(examples):
+            breakdown += f" above_cap={correct - within_correct}/{len(examples) - len(within)}"
         print(f"{name}: exact_match={correct}/{len(examples)} invalid={invalid} "
-              f"mean_answer_probability={probability:.5g}")
+              f"mean_answer_probability={probability:.5g}{breakdown}")
 
     if recovery:
         for name, histories in controls.items():
@@ -91,7 +101,7 @@ def recover(model, tokenizer, examples, prefixes, batch_size, hidden, name):
 def score_continuation(text, example, hidden):
     trace, boundary, answer = text.partition("</think>")
     first, newline, _ = trace.lstrip().partition("\n")
-    expected = example.steps[hidden].split()
+    expected = str(example.steps[hidden]).split()
     words = first.split()
     accumulator = words[:1] == expected[:1]
     equation = bool(boundary or newline) and words == expected

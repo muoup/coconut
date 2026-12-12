@@ -5,22 +5,28 @@ from torch.nn.utils.rnn import pad_sequence
 from data.dataset import LATENT
 
 
-def rollout(model, prompts: list[torch.Tensor], depth: int) -> list[torch.Tensor]:
+def feedback(model, embeddings, positions):
     backbone = model.get_base_model().model
-    embed = model.get_input_embeddings()
-    inputs = embed(pad_sequence(prompts, batch_first=True))
-    lengths = torch.tensor([len(p) for p in prompts], device=model.device)
-    rows = torch.arange(len(prompts), device=model.device)
+    rows = torch.arange(len(embeddings), device=model.device)
+    columns = torch.arange(embeddings.size(1), device=model.device)
+    widths = positions.amax(dim=0).tolist()
+    positions = positions.to(model.device, non_blocking=True)
     thoughts = []
-    for step in range(depth):
-        mask = torch.arange(inputs.size(1), device=model.device) < lengths[:, None]
-        output = backbone(inputs_embeds=inputs, attention_mask=mask.long(), use_cache=False)
-        thought = output.last_hidden_state[rows, lengths - 1]
+    for step, width in enumerate(widths):
+        ends = positions[:, step]
+        mask = columns[:width] < ends[:, None]
+        output = backbone(inputs_embeds=embeddings[:, :width], attention_mask=mask.long(), use_cache=False)
+        thought = output.last_hidden_state[rows, ends - 1]
         thoughts.append(thought)
-        if step + 1 < depth:
-            inputs = F.pad(inputs, (0, 0, 0, 1))
-            inputs[rows, lengths] = thought
-            lengths = lengths + 1
+        embeddings = embeddings.index_put((rows, ends), thought)
+    return embeddings, thoughts
+
+
+def rollout(model, prompts: list[torch.Tensor], depth: int) -> list[torch.Tensor]:
+    inputs = model.get_input_embeddings()(pad_sequence(prompts, batch_first=True))
+    lengths = torch.tensor([len(p) for p in prompts])
+    positions = lengths[:, None] + torch.arange(depth)
+    _, thoughts = feedback(model, F.pad(inputs, (0, 0, 0, depth)), positions)
     return thoughts
 
 
@@ -30,21 +36,16 @@ def training_loss(model, batch, targets: int, latent_count: int, diagnose: bool 
     ids = batch["input_ids"].to(device, non_blocking=True)
     inputs = {"attention_mask": batch["attention_mask"].to(device, non_blocking=True)}
     thoughts = []
+    slots = batch["input_ids"] == LATENT
+    if not torch.all(slots.sum(dim=1) == latent_count):
+        raise ValueError("All examples in a microbatch must share a latent count")
     if latent_count:
-        slots = batch["input_ids"] == LATENT
-        if not torch.all(slots.sum(dim=1) == latent_count):
-            raise ValueError("All examples in a microbatch must share a latent count")
-        starts = slots.int().argmax(dim=1).tolist()
-        prompts = [row[:start] for row, start in zip(ids, starts)]
-        thoughts = rollout(model, prompts, latent_count)
+        positions = slots.nonzero(as_tuple=True)[1].view(len(ids), latent_count)
+        embeddings = model.get_input_embeddings()(ids.clamp_min(0))
+        inputs["inputs_embeds"], thoughts = feedback(model, embeddings, positions)
         if diagnose:
             for thought in thoughts:
                 thought.retain_grad()
-        embeddings = model.get_input_embeddings()(ids.clamp_min(0))
-        rows, columns = slots.nonzero(as_tuple=True)
-        indices = rows.to(device, non_blocking=True), columns.to(device, non_blocking=True)
-        embeddings[indices] = torch.stack(thoughts, dim=1).flatten(0, 1)
-        inputs["inputs_embeds"] = embeddings
     else:
         inputs["input_ids"] = ids
 
