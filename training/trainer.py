@@ -1,0 +1,43 @@
+from time import perf_counter
+
+import torch
+
+from model.coconut import diagnostics, training_loss
+
+
+def train(model, batches, accumulation: int, learning_rate: float, *, stage=0, optimizer=None):
+    model.train()
+    parameters = [p for p in model.parameters() if p.requires_grad]
+    if optimizer is None:
+        optimizer = torch.optim.AdamW(parameters, lr=learning_rate)
+    device = model.device
+    if device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats()
+        torch.cuda.synchronize()
+
+    start = perf_counter()
+    tokens = 0
+    for step in range(1, len(batches) // accumulation + 1):
+        group = batches[(step - 1) * accumulation:step * accumulation]
+        targets = sum(batch["labels"].ne(-100).sum().item() for batch in group)
+        optimizer.zero_grad(set_to_none=True)
+        loss_sum = 0.0
+        for index, batch in enumerate(group):
+            tokens += batch["attention_mask"].sum().item()
+            diagnose = stage > 0 and step == 1 and index == 0
+            loss, thoughts = training_loss(model, batch, targets, stage, diagnose)
+            loss.backward()
+            if diagnose:
+                diagnostics(thoughts)
+            loss_sum += loss.detach()
+
+        norm = torch.nn.utils.clip_grad_norm_(parameters, 1.0, error_if_nonfinite=True)
+        optimizer.step()
+        if step == 1 or step % 10 == 0 or step * accumulation == len(batches):
+            print(f"step={step} loss={loss_sum.item():.4f} grad_norm={norm.item():.4f}")
+
+    if device.type == "cuda":
+        torch.cuda.synchronize()
+        print(f"peak_vram={torch.cuda.max_memory_allocated() / 2**30:.2f} GiB")
+    duration = perf_counter() - start
+    print(f"training={duration:.1f}s tokens/s={tokens / duration:.1f}")
