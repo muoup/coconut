@@ -40,14 +40,18 @@ def main():
     args = parser.parse_args()
     if args.minutes is not None and (not math.isfinite(args.minutes) or args.minutes <= 0):
         parser.error("Use a positive time budget")
-    deadline = perf_counter() + args.minutes * 60 if args.minutes else math.inf
     root = args.resume or args.output
     if args.resume:
         if any((args.experiment, args.arms, args.initialize, args.model, args.revision)):
             parser.error("Resume uses the saved experiment and model settings")
         config = json.loads((root / "config.json").read_text())
         suite = experiment(config["experiment"])
-        if config["suite"] != json.loads(json.dumps(asdict(suite))):
+        saved = config["suite"]
+        saved.setdefault("preview_controls", [])
+        for arm in saved["arms"]:
+            arm.setdefault("gate_lr", None)
+            arm.setdefault("alignment_weight", 0.0)
+        if saved != json.loads(json.dumps(asdict(suite))):
             parser.error("Experiment definition differs from the saved config")
     else:
         if root.exists():
@@ -71,7 +75,8 @@ def main():
     base, encoder, revision = load_base(config["source"], args.device, config["revision"])
     if not args.resume:
         config["revision"] = revision
-        prepare(root, suite, config)
+        prepare(root, suite, config, encoder)
+    deadline = perf_counter() + args.minutes * 60 if args.minutes else math.inf
     status = run_suite(root, config, suite, base, encoder, deadline)
     print(f"Suite {status} at {root}")
 

@@ -32,11 +32,11 @@ class CoconutTests(unittest.TestCase):
                 batch = self.encoder.batch(self.examples, layout)
                 model.adapter.zero_grad(set_to_none=True)
                 targets = batch["labels"].ne(-100).sum().item()
-                loss, thoughts = training_loss(model, batch, targets, cached=False, diagnose=True)
+                loss, thoughts, _ = training_loss(model, batch, targets, cached=False, diagnose=True)
                 loss.backward()
                 gradients = [p.grad for p in params]
                 model.adapter.zero_grad(set_to_none=True)
-                cached, states = training_loss(model, batch, targets, diagnose=True)
+                cached, states, _ = training_loss(model, batch, targets, diagnose=True)
                 cached.backward()
                 torch.testing.assert_close(cached, loss)
                 for h, state in zip(thoughts, states, strict=True):
@@ -66,7 +66,7 @@ class CoconutTests(unittest.TestCase):
         gradients = [p.grad for p in params]
         model.adapter.zero_grad(set_to_none=True)
         count = batch["labels"].ne(-100).sum().item()
-        loss, _ = training_loss(model, batch, count)
+        loss, _, _ = training_loss(model, batch, count)
         loss.backward()
         torch.testing.assert_close(loss, original)
         for param, grad in zip(params, gradients):

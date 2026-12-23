@@ -25,10 +25,10 @@ def environment(model):
                 dtype=str(model.embed.weight.dtype), attention=model.backbone.config._attn_implementation)
 
 
-def prepare(root, suite, config):
+def prepare(root, suite, config, encoder=None):
     root.mkdir(parents=True, exist_ok=True)
-    data = splits(suite.task, suite.seed, validation=suite.validation_size, test=suite.test_size,
-                  train=suite.train_size)
+    data = splits(suite.task, suite.seed, encoder=encoder, limit=suite.limit,
+                  validation=suite.validation_size, test=suite.test_size, train=suite.train_size)
     for name, rows in data.items():
         path = root / f"{name}.jsonl"
         path.write_text("".join(json.dumps(row) + "\n" for row in rows))
@@ -67,6 +67,8 @@ class Recorder:
                 for row in rows:
                     print(json.dumps({**event, **row}), file=stream)
         if event["split"] != "train" or event["update"] == 1 or event["update"] % 10 == 0:
-            keys = ("loss", "accuracy", "recovery", "counterfactual_match", "median_latency_ms")
+            keys = ("loss", "answer_ce", "alignment_loss", "gate_mean", "gate_std", "gate_grad_norm",
+                    "seconds", "accuracy", "answer_nll", "teacher_nll", "truncated", "recovery", "counterfactual_match",
+                    "median_latency_ms")
             values = " ".join(f"{k}={metrics[k]:.4g}" for k in keys if k in metrics)
             print(*event.values(), values, flush=True)

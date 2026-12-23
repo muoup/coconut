@@ -20,7 +20,17 @@ def full_forward(backbone, embeddings, positions, attention_mask, feedback):
     return output.last_hidden_state, thoughts
 
 
+@torch.no_grad()
+def teacher_state(model, batch):
+    ids = batch["teacher_ids"].to(model.device)
+    lengths = batch["teacher_lengths"].to(model.device)
+    mask = torch.arange(ids.size(1), device=model.device) < lengths[:, None]
+    output = model.backbone(input_ids=ids, attention_mask=mask.long(), use_cache=False)
+    return output.last_hidden_state[torch.arange(len(ids), device=model.device), lengths - 1].float()
+
+
 def training_loss(model, batch, targets, *, cached=True, diagnose=False):
+    teacher = teacher_state(model, batch) if "teacher_ids" in batch else None
     ids = batch["input_ids"]
     slots = ids.eq(LATENT)
     counts = slots.sum(dim=1)
@@ -40,7 +50,12 @@ def training_loss(model, batch, targets, *, cached=True, diagnose=False):
     expected = labels[rows, columns].to(model.device)
     logits = model.project(hidden[rows.to(model.device), columns.to(model.device)])
     loss = F.cross_entropy(logits.float(), expected, reduction="sum") / targets
-    return loss, thoughts
+    alignment = None
+    if teacher is not None:
+        boundary = labels.ne(IGNORE).long().argmax(dim=1).to(model.device)
+        student = hidden[torch.arange(len(ids), device=model.device), boundary].float()
+        alignment = 1 - F.cosine_similarity(student, teacher, dim=-1)
+    return loss, thoughts, alignment
 
 
 @torch.no_grad()

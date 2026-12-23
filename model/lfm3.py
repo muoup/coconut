@@ -3,6 +3,7 @@ from dataclasses import asdict
 
 import torch
 from peft import LoraConfig, PeftModel, TaskType, get_peft_model
+from safetensors.torch import load_file, save_file
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from reasoning.feedback import Feedback
@@ -17,6 +18,14 @@ def load_base(source, device, revision=None):
     revision = getattr(base.config, "_commit_hash", None) or revision
     tokenizer = AutoTokenizer.from_pretrained(source, revision=revision)
     return base.to(device), Encoder(tokenizer), revision
+
+
+def load_feedback(path, settings, model):
+    size = model.embed.weight.size(1) if settings.get("learned") else None
+    feedback = Feedback(settings["scale"], size)
+    if size:
+        feedback.load_state_dict(load_file(path / "feedback.safetensors"))
+    return feedback.to(model.device)
 
 
 class LFM3:
@@ -43,6 +52,9 @@ class LFM3:
         self.adapter.save_pretrained(path, save_embedding_layers=False)
         settings = dict(source=source, revision=revision, layout=asdict(layout),
                         scale=self.feedback.scale, **metadata)
+        if self.feedback.gate is not None:
+            settings["learned"] = True
+            save_file(self.feedback.state_dict(), path / "feedback.safetensors")
         (path / "reasoning.json").write_text(json.dumps(settings, indent=2) + "\n")
 
 
@@ -50,5 +62,6 @@ def load_export(path, device):
     settings = json.loads((path / "reasoning.json").read_text())
     base, encoder, _ = load_base(settings["source"], device, settings["revision"])
     adapter = PeftModel.from_pretrained(base, path).eval()
-    model = LFM3(adapter, Feedback(settings["scale"]))
+    model = LFM3(adapter)
+    model.feedback = load_feedback(path, settings, model)
     return model, encoder, Layout(**settings["layout"]), settings

@@ -1,4 +1,5 @@
 from dataclasses import asdict, dataclass, field
+from itertools import islice
 from random import Random
 from typing import Protocol
 
@@ -26,18 +27,22 @@ class Example:
 
 
 class Task(Protocol):
-    def sample(self, rng: Random) -> Example: ...
     def score(self, example: Example, answer: str) -> dict: ...
 
 
-def splits(task, seed, **sizes):
-    rng = Random(seed)
+def splits(task, seed, *, encoder=None, limit=None, **sizes):
+    if hasattr(task, "examples"):
+        train = task.examples("train", seed, encoder, limit)
+        held_out = task.examples("dev", seed, encoder, limit)
+    else:
+        rng = Random(seed)
+        train = held_out = iter(lambda: task.sample(rng), None)
     seen = set()
     result = {}
     for name, size in sizes.items():
         rows = []
-        for _ in range(100 * size):
-            example = task.sample(rng)
+        source = train if name == "train" else held_out
+        for example in islice(source, 100 * size):
             if example.key in seen:
                 continue
             seen.add(example.key)

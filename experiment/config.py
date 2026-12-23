@@ -27,6 +27,17 @@ class Arm:
     stages: tuple[Stage, ...]
     parent: str | None = None
     normalize: bool = False
+    gate_lr: float | None = None
+    alignment_weight: float = 0.0
+
+    def __post_init__(self):
+        if self.gate_lr is not None and (self.gate_lr <= 0 or self.normalize):
+            raise ValueError("Choose a positive gate learning rate or fixed normalization")
+        if self.alignment_weight < 0:
+            raise ValueError("Alignment weight must be nonnegative")
+        if self.alignment_weight and any(not s.layout.latents or s.layout.written_from is not None
+                                         for s in self.stages):
+            raise ValueError("Alignment requires a fully latent student")
 
 
 @dataclass(frozen=True)
@@ -47,6 +58,7 @@ class Suite:
     limit: int = 12
     cached: bool = True
     benchmark_size: int = 4
+    preview_controls: tuple[str, ...] = ()
 
     def __post_init__(self):
         if min(self.validation_size, self.test_size) < 2:

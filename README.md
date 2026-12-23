@@ -6,15 +6,26 @@ This PyTorch playground trains LoRA adapters on `LiquidAI/LFM3-1.7B`. The first 
 
 1. Run `python -m experiment.bundle` from the repository root. The archive contains Python sources, tests and requirements.
 2. Open [colab.ipynb](colab.ipynb) on a GPU with native BF16. Run setup and upload `.local/coconut-source.zip`.
-3. Choose a new run name. The notebook defaults to a 30-minute budget and stores runs under `MyDrive/coconut`. The limit is checked between optimizer updates. Allow time for the last validation, interventions and checkpoint write.
+3. Choose a new run name. The notebook defaults to a five-minute MuSiQue smoke test and stores runs under `MyDrive/coconut`. The timer starts after base model and dataset preparation. The limit is checked between optimizer updates. Allow time for the last validation, interventions and checkpoint write.
 4. Rerun the training cell to continue. On a new VM upload the run's `source.zip`, remount Drive and use the same name. Run the final sync cell before disconnecting.
 
 The notebook retains Colab's CUDA build of PyTorch. Local versions are in [requirements.txt](requirements.txt).
+
+## MuSiQue smoke test
+
+[The experiment](experiments/musique.py) uses one LFM3-1.7B LoRA adapter, three latent positions and eight examples per update. The first run fetches the pinned [MuSiQue answerable files](https://huggingface.co/datasets/dgslibisey/MuSiQue) from Hugging Face. Resume reads the saved examples. Training uses 1,024 distinct short two-hop questions. Validation and test use disjoint subsets of the development split with 16 and 64 questions. Each prompt includes only the two shuffled supporting paragraphs, capped at 320 tokens by dropping long examples. Answer and bridge limits are 12 tokens each, including EOS for the answer.
+
+- The teacher sees the annotated first-hop answer inside `<think>`. During training its input stops at `</think>`. The student reads the same prompt with three latent vectors instead of the hint. There is no written warmup.
+- The loss adds answer cross-entropy per target token to mean cosine distance per example at the end-of-thought boundary. Gradients flow through the student only. Both passes share weights, so the teacher changes after each update.
+- A small linear layer chooses a scalar gate from each hidden direction. Output norm is `embedding_norm * (hidden_norm / embedding_norm) ** gate`. The gate starts at 0.15. Values near zero approximate fixed normalization and values near one preserve the raw norm. Keep `feedback.safetensors` alongside exported PEFT weights and `reasoning.json`.
+- Compare validation `teacher_nll` with `answer_nll` to see whether the gold hint helps. Both sum answer token losses, including EOS, then average over questions. Score uses normalized exact match against the supplied answers and aliases and requires EOS. A single question changes accuracy by 6.25 percentage points.
+- On timeout, the runner checks normal, deleted and shuffled feedback and exports current weights to `learned/preview`. The checkpoint in `learned/latest.pt` resumes training. Only scheduled validations every 20 updates and the last update count toward best-model selection. Training stops at 128 updates. A smoke test can reveal numerical or data problems. Claims about reasoning or speed need a larger comparison against independently trained baselines.
 
 ## Local commands
 
 ```sh
 python -m unittest discover -s tests
+python train.py --experiment musique --output runs/musique-smoke --device cuda --minutes 5
 python train.py --experiment traversal --output runs/pilot --device cuda --minutes 30
 python train.py --resume runs/pilot --device cuda --minutes 30
 ```

@@ -1,5 +1,6 @@
 import json
 import random
+from pathlib import Path
 from time import perf_counter
 
 import torch
@@ -7,7 +8,7 @@ import torch
 from evaluation.benchmark import benchmark
 from evaluation.evaluate import evaluate
 from experiment.metrics import Recorder, environment, read_split, write_json
-from model.lfm3 import LFM3
+from model.lfm3 import LFM3, load_feedback
 from reasoning.feedback import Feedback
 from training import checkpoint
 from training.curriculum import Progress, Sampler
@@ -29,7 +30,15 @@ class Run:
         torch.manual_seed(suite.seed)
         self.latest = self.path / "latest.pt"
         self.model = LFM3.trainable(base, suite.rank, None if self.latest.exists() else initialize)
-        self.trainer = Trainer(self.model, suite.learning_rate, suite.cached)
+        calibrated = Feedback.calibrated(self.model, encoder, self.train[:32], learned=arm.gate_lr is not None)
+        if arm.normalize or arm.gate_lr is not None:
+            self.model.feedback = calibrated
+        if arm.gate_lr is not None and initialize and not self.latest.exists():
+            settings = json.loads((Path(initialize) / "reasoning.json").read_text())
+            if settings.get("learned"):
+                self.model.feedback = load_feedback(Path(initialize), settings, self.model)
+        self.trainer = Trainer(self.model, suite.learning_rate, suite.cached,
+                               gate_lr=arm.gate_lr, alignment_weight=arm.alignment_weight)
         self.progress = Progress()
         self.best = None
         sampler_state = None
@@ -37,9 +46,6 @@ class Run:
             self.progress, sampler_state, self.best = checkpoint.resume(self.latest, self.trainer, self.recorder)
         else:
             self.recorder.restore({})
-            calibrated = Feedback.calibrated(self.model, encoder, self.train[:32])
-            if arm.normalize:
-                self.model.feedback = calibrated
             write_json(self.path / "environment.json", dict(environment(self.model), embedding_norm=calibrated.scale))
         self.sampler = self.new_sampler()
         if sampler_state:
@@ -62,15 +68,15 @@ class Run:
         examples = self.train[:stage.overfit] if stage.overfit else self.validation
         split = "overfit" if stage.overfit else "validation"
         results = evaluate(self.model, self.encoder, suite.task, examples, stage.layout, suite.limit,
-                           suite.eval_batch_size)
+                           suite.eval_batch_size, teacher=bool(self.arm.alignment_weight))
         _, metrics, rows = next(results)
         self.recorder.record(self.event(split, condition="normal"), metrics, rows)
         return metrics
 
-    def export(self, path, stage):
+    def export(self, path, stage, update):
         self.model.export(path, stage.layout, self.config["source"], self.config["revision"],
                           experiment=self.config["experiment"], arm=self.arm.name, stage=stage.name,
-                          update=self.best["update"], limit=self.suite.limit)
+                          update=update, limit=self.suite.limit)
 
     def finish_stage(self, stage):
         suite = self.suite
@@ -79,7 +85,7 @@ class Run:
         if self.best["update"] != progress.update:
             latest = checkpoint.snapshot(self.model)
             checkpoint.restore_weights(self.model, self.best["adapter"])
-        self.export(self.path / stage.name, stage)
+        self.export(self.path / stage.name, stage, self.best["update"])
         if not stage.overfit:
             event = dict(arm=self.arm.name, stage=stage.name, update=self.best["update"])
             if stage.layout.latents:
@@ -93,23 +99,38 @@ class Run:
                 metrics = benchmark(self.model, self.encoder, prompts, stage.layout, suite.limit)
                 self.recorder.record(dict(**event, split="benchmark"), metrics)
         if progress.status != "running":
-            self.export(self.path / "export", stage)
+            self.export(self.path / "export", stage, self.best["update"])
         else:
             self.sampler = self.new_sampler()
         if latest is not None:
             checkpoint.restore_weights(self.model, latest)
         self.best = None
 
+    def preview(self):
+        suite = self.suite
+        results = evaluate(self.model, self.encoder, suite.task, self.validation, self.stage.layout,
+                           suite.limit, suite.eval_batch_size, controls=suite.preview_controls,
+                           teacher=bool(self.arm.alignment_weight))
+        for condition, metrics, rows in results:
+            if condition == "normal" and self.progress.step % suite.interval == 0:
+                continue
+            self.recorder.record(self.event("validation", condition=condition), metrics, rows)
+        self.export(self.path / "preview", self.stage, self.progress.update)
+
     def fit(self, deadline):
         suite = self.suite
         progress = self.progress
+        initial_update = progress.update
         while progress.status == "running":
             stage = self.stage
             if perf_counter() >= deadline:
+                if suite.preview_controls and progress.update > initial_update and progress.step:
+                    self.preview()
                 checkpoint.save(self.latest, self.trainer, progress, self.sampler, self.recorder, self.best)
                 return "paused"
             start = perf_counter()
-            batches = [self.encoder.batch(self.sampler.draw(suite.batch_size), stage.layout)
+            batches = [self.encoder.batch(self.sampler.draw(suite.batch_size), stage.layout,
+                                          distill=bool(self.arm.alignment_weight))
                        for _ in range(suite.accumulation)]
             progress.step += 1
             progress.update += 1

@@ -68,10 +68,11 @@ def summarize(rows, layout):
 
 
 @torch.inference_mode()
-def evaluate(model, encoder, task, examples, layout, limit, batch_size, *, controls=False, prefixes=False):
+def evaluate(model, encoder, task, examples, layout, limit, batch_size, *, controls=False, prefixes=False,
+             teacher=False):
     model.adapter.eval()
 
-    def run(plan, replacements, targets):
+    def run(plan, replacements, targets, *, compare_teacher=False):
         predictions, history = [], []
         for start in range(0, len(examples), batch_size):
             group = slice(start, start + batch_size)
@@ -85,16 +86,22 @@ def evaluate(model, encoder, task, examples, layout, limit, batch_size, *, contr
                 entry = score(task, encoder, example, plan, output)
                 predictions.append(dict(row=row, expected=example.answer, answer_nll=loss,
                                         **entry, **targets.get(row, {})))
+            if compare_teacher:
+                hinted = answer_nll(model, encoder, batch, Layout(written_from=0), None)
+                for prediction, loss in zip(predictions[group], hinted, strict=True):
+                    prediction["teacher_nll"] = loss
         metrics = summarize(predictions, plan)
         states = torch.cat(history) if history else None
         if states is not None:
             metrics.update(diagnostics(states))
         return metrics, predictions, states
 
-    metrics, predictions, states = run(layout, {}, {})
+    metrics, predictions, states = run(layout, {}, {}, compare_teacher=teacher)
     yield "normal", metrics, predictions
     if controls and states is not None:
         for name, plan, change, targets in interventions(task, examples, layout, states):
+            if controls is not True and name not in controls:
+                continue
             metrics, predictions, _ = run(plan, change, targets)
             yield name, metrics, predictions
     if prefixes and layout.slots:

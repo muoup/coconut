@@ -62,9 +62,21 @@ class Encoder:
         targets = written + self.answer(example)
         return torch.tensor(prefix + targets), torch.tensor([IGNORE] * len(prefix) + targets)
 
-    def batch(self, examples, layout):
+    def teacher(self, example):
+        trace = self.tokens(Layout(written_from=0).trace(example))
+        if not trace:
+            raise ValueError("Distillation requires intermediate steps")
+        return torch.tensor(self.prompt(example.prompt) + trace + self.boundary)
+
+    def batch(self, examples, layout, *, distill=False):
         rows = [self.encode(example, layout) for example in examples]
-        return collate(rows, self.tokenizer.pad_token_id)
+        pad = self.tokenizer.pad_token_id
+        batch = collate(rows, pad)
+        if distill:
+            prefixes = [self.teacher(example) for example in examples]
+            batch["teacher_ids"] = pad_sequence(prefixes, batch_first=True, padding_value=pad)
+            batch["teacher_lengths"] = torch.tensor([len(p) for p in prefixes])
+        return batch
 
 
 def collate(rows, pad_id):
