@@ -6,10 +6,22 @@ This PyTorch playground trains LoRA adapters on `LiquidAI/LFM3-1.7B`. The first 
 
 1. Run `python -m experiment.bundle` from the repository root. The archive contains Python sources, tests and requirements.
 2. Open [colab.ipynb](colab.ipynb) on a GPU with native BF16. Run setup and upload `.local/coconut-source.zip`.
-3. Choose a new run name. The notebook defaults to a five-minute MuSiQue smoke test and stores runs under `MyDrive/coconut`. The timer starts after base model and dataset preparation. The limit is checked between optimizer updates. Allow time for the last validation, interventions and checkpoint write.
-4. Rerun the training cell to continue. On a new VM upload the run's `source.zip`, remount Drive and use the same name. Run the final sync cell before disconnecting.
+3. Choose a new run name. The notebook defaults to the three-hour mixed experiment and stores runs under `MyDrive/coconut`. The timer starts after base model and dataset preparation. The limit is checked between optimizer updates. Allow time for the last validation, interventions and checkpoint write.
+4. Press the training cell’s stop button once to pause. Wait for `Checkpoint saved` and `Suite paused` before disconnecting. Rerun the training cell to continue. On a new VM upload the run's `source.zip`, remount Drive and use the same name. Run the final sync cell before disconnecting.
 
 The notebook retains Colab's CUDA build of PyTorch. Local versions are in [requirements.txt](requirements.txt).
+
+## Mixed reasoning
+
+[The mixed run](experiments/mixed.py) starts a fresh adapter on LFM3-1.7B. It uses four latent positions, eight examples per update, a gate learning rate of 0.0001 and the same answer and alignment losses as the smoke test. The 6,000 training examples repeat in shuffled order. Validation uses 96 questions and the reserved test set uses 480.
+
+- [OpenThink](https://huggingface.co/datasets/slmconsortium/OpenThink) contributes 4,000 short-answer examples. We keep agreement-checked rows, remove the final-answer section and concluding sentence, and stop before earlier literal answer occurrences. Paraphrases can still give away the answer. Scoring ignores case, whitespace and trailing periods.
+- MuSiQue contributes 1,500 two-hop questions. A random distractor joins the two shuffled supporting paragraphs. Prompts are capped at 448 tokens.
+- Traversal contributes 500 four-hop problems. The teacher sees the three intermediate letters.
+
+Every 100 updates, the runner evaluates normal, deleted and within-source shuffled feedback, records per-source results and saves a checkpoint. The best validation adapter goes to `learned/export`. A pause saves the current state in `learned/latest.pt` and inference weights in `learned/preview`. The runner finishes an active update or validation pass before pausing. A runtime crash can lose work since the last save.
+
+The mixed experiment stops after 180 cumulative minutes or 4,500 updates. The time budget includes periodic validation and excludes setup and paused time. The last operation and writes can run past the deadline. Set `minutes` lower to schedule a shorter session. A terminal `timed_out` run has used its budget. Use a fresh name to start another run.
 
 ## MuSiQue smoke test
 
@@ -25,12 +37,14 @@ The notebook retains Colab's CUDA build of PyTorch. Local versions are in [requi
 
 ```sh
 python -m unittest discover -s tests
+python train.py --experiment mixed --output runs/mixed-001 --device cuda
+python train.py --resume runs/mixed-001 --device cuda
 python train.py --experiment musique --output runs/musique-smoke --device cuda --minutes 5
 python train.py --experiment traversal --output runs/pilot --device cuda --minutes 30
 python train.py --resume runs/pilot --device cuda --minutes 30
 ```
 
-Select individual branches with `--arms raw normalized`. The runner includes their shared prerequisites. Use `--model` for a local LFM3 directory. The default device is CPU with float32 weights. CUDA uses BF16.
+Press Ctrl+C once during CLI training for a graceful pause. Select individual branches with `--arms raw normalized`. The runner includes their shared prerequisites. Use `--model` for a local LFM3 directory. The default device is CPU with float32 weights. CUDA uses BF16.
 
 To branch from a saved stage with a fresh optimizer, choose an existing adapter folder. The initialization and destination must use the same base revision and LoRA configuration.
 

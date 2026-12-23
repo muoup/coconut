@@ -67,7 +67,7 @@ class TrainingTests(unittest.TestCase):
             full = start(root / "full")
             full.fit(float("inf"))
             interrupted = start(root / "paused")
-            with patch("experiment.runner.perf_counter", side_effect=[0, 0, 0] * 3 + [2]):
+            with patch("experiment.runner.perf_counter", side_effect=lambda: interrupted.progress.update // 3):
                 self.assertEqual(interrupted.fit(1), "paused")
             self.assertEqual(interrupted.progress.update, 3)
             path = interrupted.path / "metrics.jsonl"

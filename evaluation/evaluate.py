@@ -57,6 +57,11 @@ def summarize(rows, layout):
     for key in rows[0]:
         if isinstance(rows[0][key], (bool, float, int)) and key not in ("row", "donor"):
             metrics["accuracy" if key == "correct" else key] = mean(r[key] for r in rows)
+    sources = sorted({row["source"] for row in rows if "source" in row})
+    for source in sources:
+        subset = [row for row in rows if row["source"] == source]
+        metrics[f"{source}_accuracy"] = mean(row["correct"] for row in subset)
+        metrics[f"{source}_answer_nll"] = mean(row["answer_nll"] for row in subset)
     swaps = [r for r in rows if "counterfactual" in r]
     if swaps:
         metrics["eligible"] = len(swaps)

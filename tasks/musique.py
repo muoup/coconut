@@ -29,6 +29,7 @@ class MuSiQue:
     revision: str = "c8f4f8c9465fb69d31a8eae894c3fd509c4ca321"
     max_prompt: int = 320
     max_bridge: int = 12
+    distractors: int = 0
 
     def examples(self, split, seed, encoder, limit):
         rng = Random(seed)
@@ -45,6 +46,11 @@ class MuSiQue:
             supports = [p for p in row["paragraphs"] if p["is_supporting"]]
             if len(supports) != 2:
                 continue
+            if self.distractors:
+                other = [p for p in row["paragraphs"] if not p["is_supporting"]]
+                if len(other) < self.distractors:
+                    continue
+                supports.extend(rng.sample(other, self.distractors))
             rng.shuffle(supports)
             context = "\n\n".join(p["title"] + "\n" + p["paragraph_text"] for p in supports)
             prompt = f"{context}\n\nGive only the short answer to this question.\n{row['question']}"

@@ -10,6 +10,8 @@ class Progress:
     best: float = -1
     stale: int = 0
     status: str = "running"
+    elapsed: float = 0.0
+    pending_validation: bool = False
 
     def observe(self, stage, metrics, patience, last):
         value = metrics[stage.metric]

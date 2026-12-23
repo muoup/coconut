@@ -31,7 +31,11 @@ class Task(Protocol):
 
 
 def splits(task, seed, *, encoder=None, limit=None, **sizes):
-    if hasattr(task, "examples"):
+    if hasattr(task, "splits"):
+        return task.splits(seed, encoder, limit, sizes)
+    if hasattr(task, "pool"):
+        train = held_out = task.pool(seed, encoder, limit)
+    elif hasattr(task, "examples"):
         train = task.examples("train", seed, encoder, limit)
         held_out = task.examples("dev", seed, encoder, limit)
     else:

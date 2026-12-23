@@ -59,8 +59,12 @@ class Suite:
     cached: bool = True
     benchmark_size: int = 4
     preview_controls: tuple[str, ...] = ()
+    validation_controls: tuple[str, ...] = ()
+    max_minutes: int | None = None
 
     def __post_init__(self):
+        if self.max_minutes is not None and (self.max_minutes <= 0 or len(self.arms) != 1):
+            raise ValueError("Cumulative time limits require one arm and a positive budget")
         if min(self.validation_size, self.test_size) < 2:
             raise ValueError("Controls require at least two held-out examples")
         if min(self.train_size, self.interval, self.patience, self.batch_size, self.accumulation,

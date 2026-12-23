@@ -4,7 +4,14 @@ from dataclasses import replace
 def interventions(task, examples, layout, states):
     yield "deleted", replace(layout, slots=0), {}, {}
     yield "zeroed", layout, {i: s.new_zeros(s.shape) for i, s in enumerate(states.unbind(1))}, {}
-    yield "shuffled", layout, {i: s.roll(1, 0) for i, s in enumerate(states.unbind(1))}, {}
+    groups = {}
+    for index, example in enumerate(examples):
+        groups.setdefault(example.metadata.get("source"), []).append(index)
+    order = list(range(len(examples)))
+    for indices in groups.values():
+        for i, index in enumerate(indices):
+            order[index] = indices[i - 1]
+    yield "shuffled", layout, {i: s[order] for i, s in enumerate(states.unbind(1))}, {}
     yield "mean", layout, {i: s.mean(0).expand_as(s) for i, s in enumerate(states.unbind(1))}, {}
     for slot, values in enumerate(states.unbind(1)):
         donors = []

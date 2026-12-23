@@ -62,16 +62,23 @@ class Run:
     def event(self, split, **kwargs):
         return dict(arm=self.arm.name, stage=self.stage.name, update=self.progress.update, split=split, **kwargs)
 
-    def validate(self):
+    def validate(self, stopping):
         suite = self.suite
         stage = self.stage
         examples = self.train[:stage.overfit] if stage.overfit else self.validation
         split = "overfit" if stage.overfit else "validation"
         results = evaluate(self.model, self.encoder, suite.task, examples, stage.layout, suite.limit,
-                           suite.eval_batch_size, teacher=bool(self.arm.alignment_weight))
-        _, metrics, rows = next(results)
-        self.recorder.record(self.event(split, condition="normal"), metrics, rows)
-        return metrics
+                           suite.eval_batch_size, teacher=bool(self.arm.alignment_weight),
+                           controls=suite.validation_controls)
+        _, normal, rows = next(results)
+        self.recorder.record(self.event(split, condition="normal"), normal, rows)
+        while suite.validation_controls and not stopping():
+            result = next(results, None)
+            if result is None:
+                break
+            condition, metrics, rows = result
+            self.recorder.record(self.event(split, condition=condition), metrics, rows)
+        return normal
 
     def export(self, path, stage, update):
         self.model.export(path, stage.layout, self.config["source"], self.config["revision"],
@@ -88,7 +95,7 @@ class Run:
         self.export(self.path / stage.name, stage, self.best["update"])
         if not stage.overfit:
             event = dict(arm=self.arm.name, stage=stage.name, update=self.best["update"])
-            if stage.layout.latents:
+            if stage.layout.latents and not suite.validation_controls:
                 results = evaluate(self.model, self.encoder, suite.task, self.validation, stage.layout,
                                    suite.limit, suite.eval_batch_size, controls=True, prefixes=True)
                 for condition, metrics, rows in results:
@@ -117,43 +124,78 @@ class Run:
             self.recorder.record(self.event("validation", condition=condition), metrics, rows)
         self.export(self.path / "preview", self.stage, self.progress.update)
 
-    def fit(self, deadline):
+    def train_step(self):
+        suite = self.suite
+        progress = self.progress
+        start = perf_counter()
+        batches = [self.encoder.batch(self.sampler.draw(suite.batch_size), self.stage.layout,
+                                      distill=bool(self.arm.alignment_weight))
+                   for _ in range(suite.accumulation)]
+        progress.step += 1
+        progress.update += 1
+        progress.pending_validation = progress.step % suite.interval == 0 or progress.step == self.stage.updates
+        metrics = self.trainer.step(batches, diagnose=progress.pending_validation or progress.step == 1)
+        metrics["seconds"] = perf_counter() - start
+        self.recorder.record(self.event("train"), metrics)
+
+    def fit(self, deadline, pause=None):
         suite = self.suite
         progress = self.progress
         initial_update = progress.update
+        budget = suite.max_minutes * 60 if suite.max_minutes else None
+        if budget:
+            origin = perf_counter() - progress.elapsed
+            print(f"Remaining training budget {max(0, budget - progress.elapsed) / 60:.1f} minutes", flush=True)
+
+        def stopping():
+            now = perf_counter()
+            if budget:
+                progress.elapsed = now - origin
+                if progress.elapsed >= budget:
+                    return True
+            return now >= deadline or (pause is not None and pause())
+
+        def save():
+            if budget:
+                progress.elapsed = perf_counter() - origin
+            checkpoint.save(self.latest, self.trainer, progress, self.sampler, self.recorder, self.best)
+
         while progress.status == "running":
-            stage = self.stage
-            if perf_counter() >= deadline:
-                if suite.preview_controls and progress.update > initial_update and progress.step:
+            if stopping():
+                expired = budget and progress.elapsed >= budget
+                if expired:
+                    progress.status = "timed_out"
+                advanced = progress.update > initial_update and progress.step
+                if suite.preview_controls and advanced and not (pause and pause()):
                     self.preview()
-                checkpoint.save(self.latest, self.trainer, progress, self.sampler, self.recorder, self.best)
-                return "paused"
-            start = perf_counter()
-            batches = [self.encoder.batch(self.sampler.draw(suite.batch_size), stage.layout,
-                                          distill=bool(self.arm.alignment_weight))
-                       for _ in range(suite.accumulation)]
-            progress.step += 1
-            progress.update += 1
-            due = progress.step % suite.interval == 0 or progress.step == stage.updates
-            metrics = self.trainer.step(batches, diagnose=due or progress.step == 1)
-            metrics["seconds"] = perf_counter() - start
-            self.recorder.record(self.event("train"), metrics)
-            if not due:
+                save()
+                print(f"Checkpoint saved at update {progress.update} in {self.latest}", flush=True)
+                if budget and progress.update:
+                    self.export(self.path / "preview", self.stage, progress.update)
+                if not expired:
+                    return "paused"
+                break
+            if not progress.pending_validation:
+                self.train_step()
                 continue
-            metrics = self.validate()
+            stage = self.stage
+            metrics = self.validate(stopping)
+            progress.pending_validation = False
             last = progress.stage == len(self.arm.stages) - 1
             improved = progress.observe(stage, metrics, suite.patience, last)
             if improved:
                 self.best = dict(adapter=checkpoint.snapshot(self.model), update=progress.update)
+                if budget:
+                    self.export(self.path / "export", stage, progress.update)
             if progress.status != "running" or stage != self.stage:
                 self.finish_stage(stage)
-            checkpoint.save(self.latest, self.trainer, progress, self.sampler, self.recorder, self.best)
+            save()
         write_json(self.path / "result.json", dict(status=progress.status, stage=self.stage.name,
-                                                   updates=progress.update))
+                                                   updates=progress.update, elapsed=progress.elapsed))
         return progress.status
 
 
-def run_suite(root, config, suite, base, encoder, deadline):
+def run_suite(root, config, suite, base, encoder, deadline, pause=None):
     for arm in suite.arms:
         if arm.name not in config["arms"]:
             continue
@@ -173,10 +215,10 @@ def run_suite(root, config, suite, base, encoder, deadline):
                 continue
             initialize = parent / "export"
         run = Run(root, config, suite, arm, base, encoder, initialize)
-        status = run.fit(deadline)
+        status = run.fit(deadline, pause)
         base = run.model.adapter.unload()
         del run
         print(arm.name, status)
-        if status == "paused":
+        if status in ("paused", "timed_out"):
             return status
     return "finished"

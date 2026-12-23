@@ -1,6 +1,7 @@
 import argparse
 import json
 import math
+import signal
 from dataclasses import asdict
 from pathlib import Path
 from time import perf_counter
@@ -40,6 +41,13 @@ def main():
     args = parser.parse_args()
     if args.minutes is not None and (not math.isfinite(args.minutes) or args.minutes <= 0):
         parser.error("Use a positive time budget")
+    interrupted = False
+
+    def request_pause(signum, frame):
+        nonlocal interrupted
+        interrupted = True
+
+    signal.signal(signal.SIGINT, request_pause)
     root = args.resume or args.output
     if args.resume:
         if any((args.experiment, args.arms, args.initialize, args.model, args.revision)):
@@ -48,6 +56,10 @@ def main():
         suite = experiment(config["experiment"])
         saved = config["suite"]
         saved.setdefault("preview_controls", [])
+        saved.setdefault("max_minutes", None)
+        saved.setdefault("validation_controls", [])
+        if config["experiment"] == "musique":
+            saved["task"].setdefault("distractors", 0)
         for arm in saved["arms"]:
             arm.setdefault("gate_lr", None)
             arm.setdefault("alignment_weight", 0.0)
@@ -76,8 +88,10 @@ def main():
     if not args.resume:
         config["revision"] = revision
         prepare(root, suite, config, encoder)
-    deadline = perf_counter() + args.minutes * 60 if args.minutes else math.inf
-    status = run_suite(root, config, suite, base, encoder, deadline)
+    deadline = math.inf
+    if args.minutes and (not suite.max_minutes or args.minutes < suite.max_minutes):
+        deadline = perf_counter() + args.minutes * 60
+    status = run_suite(root, config, suite, base, encoder, deadline, pause=lambda: interrupted)
     print(f"Suite {status} at {root}")
 
 
