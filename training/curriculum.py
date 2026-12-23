@@ -1,33 +1,55 @@
-import torch
-
-from data.arithmetic import DEPTH
-from data.dataset import collate, encode
-from training.gated import fit_gated
-from training.schedule import continuous_batches
-from training.trainer import train
+from dataclasses import dataclass
+from random import Random
 
 
-def fit(model, tokenizer, examples, held_out, args):
-    parameters = [p for p in model.parameters() if p.requires_grad]
-    optimizer = torch.optim.AdamW(parameters, lr=args.learning_rate, fused=model.device.type == "cuda")
-    if args.curriculum == "gated":
-        return fit_gated(model, tokenizer, held_out, args, optimizer)
-    if args.curriculum == "continuous":
-        batches = continuous_batches(tokenizer, held_out, args)
-        train(model, batches, args.accumulation, args.learning_rate, per_example=True,
-              optimizer=optimizer, training_cache=args.training_cache)
-        return
+@dataclass
+class Progress:
+    stage: int = 0
+    step: int = 0
+    update: int = 0
+    best: float = -1
+    stale: int = 0
+    status: str = "running"
 
-    stages = range(DEPTH + 1) if args.coconut else [None]
-    for stage in stages:
-        rows = [encode(tokenizer, example, stage) for example in examples]
-        batches = [
-            collate(rows[i:i + args.batch_size], tokenizer.pad_token_id)
-            for i in range(0, len(rows), args.batch_size)
-        ]
-        for epoch in range(args.epochs_per_stage):
-            print(f"stage={stage or 0} epoch={epoch + 1} examples={len(rows)}")
-            train(model, batches, args.accumulation, args.learning_rate,
-                  optimizer=optimizer, training_cache=args.training_cache)
-        if args.coconut and stage < DEPTH:
-            model.save_pretrained(args.output / f"stage-{stage}")
+    def observe(self, stage, metrics, patience, last):
+        value = metrics[stage.metric]
+        improved = value > self.best
+        if improved:
+            self.best = value
+            self.stale = 0
+        else:
+            self.stale += 1
+        passed = stage.threshold is not None and value >= stage.threshold
+        if passed or self.step == stage.updates or self.stale >= patience:
+            if stage.threshold is not None and not passed:
+                self.status = "stopped"
+            elif last:
+                self.status = "complete"
+            else:
+                self.stage += 1
+                self.step = self.stale = 0
+                self.best = -1
+        return improved
+
+
+class Sampler:
+    def __init__(self, examples, seed):
+        self.examples = examples
+        self.rng = Random(seed)
+        self.order = []
+
+    def draw(self, count):
+        batch = []
+        while len(batch) < count:
+            if not self.order:
+                self.order = list(range(len(self.examples)))
+                self.rng.shuffle(self.order)
+            batch.append(self.examples[self.order.pop()])
+        return batch
+
+    def state_dict(self):
+        return dict(order=self.order, rng=self.rng.getstate())
+
+    def restore(self, state):
+        self.order = state["order"]
+        self.rng.setstate(state["rng"])

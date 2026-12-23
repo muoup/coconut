@@ -1,0 +1,71 @@
+from dataclasses import dataclass
+from importlib import import_module
+
+from reasoning.layout import Layout
+from tasks.task import Task
+
+
+@dataclass(frozen=True)
+class Stage:
+    name: str
+    layout: Layout
+    updates: int
+    threshold: float | None = None
+    metric: str = "accuracy"
+    overfit: int = 0
+
+    def __post_init__(self):
+        if self.updates < 1 or self.overfit < 0:
+            raise ValueError("Invalid stage budget")
+        if self.threshold is not None and not 0 <= self.threshold <= 1:
+            raise ValueError("Threshold must be between zero and one")
+
+
+@dataclass(frozen=True)
+class Arm:
+    name: str
+    stages: tuple[Stage, ...]
+    parent: str | None = None
+    normalize: bool = False
+
+
+@dataclass(frozen=True)
+class Suite:
+    task: Task
+    arms: tuple[Arm, ...]
+    seed: int = 42
+    train_size: int = 2048
+    validation_size: int = 64
+    test_size: int = 256
+    interval: int = 20
+    patience: int = 2
+    batch_size: int = 2
+    accumulation: int = 4
+    eval_batch_size: int = 16
+    learning_rate: float = 1e-4
+    rank: int = 16
+    limit: int = 12
+    cached: bool = True
+    benchmark_size: int = 4
+
+    def __post_init__(self):
+        if min(self.validation_size, self.test_size) < 2:
+            raise ValueError("Controls require at least two held-out examples")
+        if min(self.train_size, self.interval, self.patience, self.batch_size, self.accumulation,
+               self.eval_batch_size, self.learning_rate, self.rank, self.limit) <= 0:
+            raise ValueError("Use positive sizes, learning rate and limits")
+        if self.benchmark_size < 0 or not self.arms:
+            raise ValueError("Use a nonnegative benchmark size and at least one arm")
+        names = set()
+        for arm in self.arms:
+            if arm.name in names or arm.parent and arm.parent not in names:
+                raise ValueError("Give arms distinct names and define parents before branches")
+            if not arm.stages or any(s.overfit > self.train_size for s in arm.stages):
+                raise ValueError("Invalid stages")
+            if len({s.name for s in arm.stages}) != len(arm.stages):
+                raise ValueError("Use distinct stage names within each arm")
+            names.add(arm.name)
+
+
+def experiment(name):
+    return import_module(f"experiments.{name}").suite

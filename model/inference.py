@@ -1,46 +1,80 @@
+from dataclasses import dataclass
+from time import perf_counter
+
 import torch
-from peft import PeftModel
 from torch.nn.utils.rnn import pad_sequence
-from transformers import AutoModelForCausalLM, AutoTokenizer
-
-from data.dataset import answer_prefix
 
 
-def load_model(source, device, adapter=None):
-    dtype = torch.float32 if device == "cpu" else torch.bfloat16
-    tokenizer = AutoTokenizer.from_pretrained(source)
-    model = AutoModelForCausalLM.from_pretrained(source, dtype=dtype).to(device)
-    if adapter:
-        model = PeftModel.from_pretrained(model, adapter)
-    return model.eval(), tokenizer
+@dataclass
+class Generation:
+    tokens: list[list[int]]
+    states: torch.Tensor | None
+    positions: int
+    times: list[float]
 
 
-def prefix_embeddings(model, tokenizer, prompt, history=None, *, force_answer=False):
-    embed = model.get_input_embeddings()
-    parts = [embed(prompt)]
-    if history is not None:
-        parts.append(history)
-    if force_answer:
-        boundary = torch.tensor(answer_prefix(tokenizer), device=model.device)
-        parts.append(embed(boundary))
-    return torch.cat(parts)
+class Decoder:
+    def __init__(self, model, prompts, cached):
+        self.model = model
+        self.cached = cached
+        self.cache = None
+        self.prefix = None
+        self.positions = 0
+        ids = pad_sequence(prompts, batch_first=True, padding_side="left")
+        lengths = torch.tensor([len(p) for p in prompts], device=model.device)
+        self.mask = (torch.arange(ids.size(1), device=model.device) >= ids.size(1) - lengths[:, None]).long()
+        self.advance(model.embed(ids))
+
+    def advance(self, embeddings):
+        if self.positions:
+            extra = self.mask.new_ones(embeddings.shape[:2])
+            self.mask = torch.cat((self.mask, extra), dim=1)
+        if not self.cached:
+            self.prefix = embeddings if self.prefix is None else torch.cat((self.prefix, embeddings), dim=1)
+            embeddings = self.prefix
+        self.positions += embeddings.size(1)
+        positions = self.mask.cumsum(dim=1).sub(1).clamp_min(0)
+        output = self.model.backbone(inputs_embeds=embeddings, attention_mask=self.mask,
+                                     position_ids=positions[:, -embeddings.size(1):],
+                                     cache=self.cache, use_cache=self.cached)
+        self.hidden = output.last_hidden_state[:, -1]
+        self.cache = output.cache
 
 
-def padded_prefixes(prefixes):
-    inputs = pad_sequence(prefixes, batch_first=True, padding_side="left")
-    lengths = torch.tensor([len(p) for p in prefixes], device=inputs.device)
-    mask = torch.arange(inputs.size(1), device=inputs.device) >= inputs.size(1) - lengths[:, None]
-    return inputs, mask.long()
+@torch.inference_mode()
+def generate(model, encoder, prompts, layout, limit, *, replacements=None, cached=True, timed=False):
+    model.adapter.eval()
+    ids = [torch.tensor(encoder.prompt(prompt), device=model.device) for prompt in prompts]
+    decoder = Decoder(model, ids, cached)
+    thoughts = []
+    for index in range(layout.latents):
+        if replacements and index in replacements:
+            state = replacements[index]
+        else:
+            state = model.feedback(decoder.hidden)
+        thoughts.append(state)
+        decoder.advance(state[:, None])
+    forced = encoder.pause * layout.slots if layout.pause else []
+    if layout.written_from is None:
+        forced += encoder.boundary
+    if forced:
+        tokens = torch.tensor(forced, device=model.device).expand(len(ids), -1)
+        decoder.advance(model.embed(tokens))
 
-
-def generate(model, tokenizer, prefixes, max_new_tokens):
-    inputs, mask = padded_prefixes(prefixes)
-    outputs = model.generate(
-        inputs_embeds=inputs,
-        attention_mask=mask,
-        do_sample=False,
-        repetition_penalty=1.0,
-        max_new_tokens=max_new_tokens,
-    ).tolist()
-    eos = tokenizer.eos_token_id
-    return [row[:row.index(eos) + 1] if eos in row else row for row in outputs]
+    outputs = []
+    times = []
+    finished = torch.zeros(len(ids), device=model.device, dtype=torch.bool)
+    for i in range(limit):
+        token = model.project(decoder.hidden).argmax(dim=-1)
+        outputs.append(token)
+        finished |= token.eq(encoder.eos)
+        done = finished.all().item()
+        if timed:
+            times.append(perf_counter())
+        if done or i + 1 == limit:
+            break
+        decoder.advance(model.embed(token[:, None]))
+    rows = torch.stack(outputs, dim=1).tolist()
+    rows = [r[:r.index(encoder.eos) + 1] if encoder.eos in r else r for r in rows]
+    states = torch.stack(thoughts, dim=1) if thoughts else None
+    return Generation(rows, states, decoder.positions, times)

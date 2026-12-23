@@ -53,7 +53,7 @@ def chunk_masks(columns, active, start, end, window, dtype):
             "conv": active[:, start:end]}
 
 
-def cached_forward(backbone, embeddings, positions, attention_mask):
+def cached_forward(backbone, embeddings, positions, attention_mask, feedback):
     config = backbone.config
     if config.model_type != "lfm3" or config._attn_implementation not in ("sdpa", "eager"):
         raise ValueError("Training cache requires LFM3 with SDPA or eager attention")
@@ -79,6 +79,6 @@ def cached_forward(backbone, embeddings, positions, attention_mask):
                           attention_mask=masks, cache=cache, use_cache=True).last_hidden_state
         outputs.append(output)
         if i < positions.size(1):
-            thoughts.append(output[rows, lengths[:, i] - 1])
+            thoughts.append(feedback(output[rows, lengths[:, i] - 1]))
         start = end
     return torch.cat(outputs, dim=1)[rows[:, None], unpack], thoughts
