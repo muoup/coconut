@@ -11,10 +11,14 @@ task = Mixture({
     "musique": (MuSiQue(max_prompt=448, distractors=1), 3),
     "traversal": (Traversal(), 1),
 })
-stage = Stage("mixed", Layout(compression=2, min_slots=1, max_slots=64), updates=2250)
-learned = Arm("learned", (stage,), gate_lr=1e-4, max_gate=0.4,
+layout = Layout(compression=2, min_slots=1, max_slots=64)
+stages = (
+    Stage("short", layout, updates=400, max_target_slots=16),
+    Stage("mixed", layout, updates=1850),
+)
+learned = Arm("learned", stages, gate_lr=1e-4, max_gate=0.4, latent_grad_clip=1.0,
               kl_weight=0.5, kl_temperature=2.0, stop_weight=0.2)
 suite = Suite(task, (learned,), train_size=18000, validation_size=96, test_size=480,
               interval=100, patience=46, eval_batch_size=8, benchmark_size=0,
-              lora_dropout=0.05, warmup=100,
+              lora_dropout=0.05, warmup=30,
               validation_controls=("deleted", "shuffled"), max_minutes=180)

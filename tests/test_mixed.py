@@ -222,3 +222,44 @@ class MixedTests(unittest.TestCase):
             self.assertEqual(settings["max_gate"], 0.4)
             self.assertTrue(exp_layout.adaptive)
             self.assertIsNotNone(exported.feedback.stopper)
+
+    def test_latent_grad_clip_and_short_stage_curriculum(self):
+        model, encoder = tiny()
+        model.feedback = Feedback(0.5, 32, max_gate=0.4, halting=True, latent_grad_clip=0.01)
+        batch = encoder.batch([Example("abc", "d", (Step("12345678"),))], Layout(6), distill="kl")
+        step = training_loss(model, batch, 2, diagnose=True)
+        step.ce.backward()
+        for thought in step.thoughts:
+            self.assertLessEqual(thought.grad.float().norm(dim=-1).max().item(), 0.01 + 1e-5)
+
+        unclipped = deepcopy(model)
+        unclipped.feedback.latent_grad_clip = None
+        batch2 = encoder.batch([Example("abc", "d", (Step("1234"),))], Layout(2), distill="kl")
+        trainer = Trainer(unclipped, 1e-4, gate_lr=1e-3, kl_weight=0.5, stop_weight=0.2)
+        metrics = trainer.step([batch2])
+        self.assertGreater(metrics["stop_grad_norm"], 0)
+
+        layout = Layout(compression=2, min_slots=1, max_slots=8)
+        stages = (
+            Stage("short", layout, updates=2, max_target_slots=3),
+            Stage("mixed", layout, updates=2),
+        )
+        arm = Arm("learned", stages, gate_lr=1e-4, max_gate=0.4, latent_grad_clip=1.0,
+                  kl_weight=0.5, stop_weight=0.2)
+        suite = Suite(Traversal(), (arm,), train_size=8, validation_size=2, test_size=2, rank=4,
+                      warmup=1, interval=2, accumulation=1, benchmark_size=0)
+        config = dict(experiment="mixed", source="tiny", revision=None)
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            prepare(root, suite, config)
+            rows = [json.loads(line) for line in (root / "train.jsonl").read_text().splitlines()]
+            for i, row in enumerate(rows):
+                if i < 4:
+                    row["steps"] = [dict(text=" " + "x" * 10, state="x")]
+            (root / "train.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+            m, enc = tiny()
+            run = Run(root, config, suite, arm, m.adapter.unload(), enc, None)
+            self.assertEqual(len(run.sampler.examples), 4)
+            self.assertTrue(all(layout.target_slots(e, enc) <= 3 for e in run.sampler.examples))
+            self.assertEqual(run.fit(float("inf")), "complete")
+            self.assertEqual(len(run.sampler.examples), 8)

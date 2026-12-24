@@ -13,12 +13,15 @@ class Stage:
     threshold: float | None = None
     metric: str = "accuracy"
     overfit: int = 0
+    max_target_slots: int | None = None
 
     def __post_init__(self):
         if self.updates < 1 or self.overfit < 0:
             raise ValueError("Invalid stage budget")
         if self.threshold is not None and not 0 <= self.threshold <= 1:
             raise ValueError("Threshold must be between zero and one")
+        if self.max_target_slots is not None and self.max_target_slots < 1:
+            raise ValueError("Max target slots must be positive")
 
 
 @dataclass(frozen=True)
@@ -29,6 +32,7 @@ class Arm:
     normalize: bool = False
     gate_lr: float | None = None
     max_gate: float = 0.4
+    latent_grad_clip: float | None = None
     alignment_weight: float = 0.0
     kl_weight: float = 0.0
     kl_temperature: float = 2.0
@@ -39,6 +43,8 @@ class Arm:
             raise ValueError("Choose a positive gate learning rate or fixed normalization")
         if not 0 < self.max_gate <= 1:
             raise ValueError("Max gate must be in (0, 1]")
+        if self.latent_grad_clip is not None and self.latent_grad_clip <= 0:
+            raise ValueError("Latent gradient clip must be positive")
         if self.alignment_weight < 0 or self.kl_weight < 0 or self.stop_weight < 0:
             raise ValueError("Loss weights must be nonnegative")
         if self.kl_temperature <= 0:

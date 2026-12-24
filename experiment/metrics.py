@@ -68,7 +68,7 @@ class Recorder:
                     print(json.dumps({**event, **row}), file=stream)
         if event["split"] != "train" or event["update"] == 1 or event["update"] % 10 == 0:
             keys = ("loss", "answer_ce", "kl_loss", "alignment_loss", "stop_loss", "lr",
-                    "gate_mean", "gate_std", "gate_grad_norm", "seconds",
+                    "gate_mean", "gate_std", "gate_grad_norm", "stop_grad_norm", "seconds",
                     "accuracy", "answer_nll", "teacher_nll", "truncated",
                     "mean_latent_slots", "cross_example_cosine_mean",
                     "openthink_accuracy", "musique_accuracy", "traversal_accuracy",

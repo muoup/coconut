@@ -34,13 +34,17 @@ class Run:
         halting = any(s.layout.adaptive for s in arm.stages)
         calibrated = Feedback.calibrated(self.model, encoder, self.train[:32],
                                          learned=arm.gate_lr is not None,
-                                         max_gate=arm.max_gate, halting=halting)
+                                         max_gate=arm.max_gate, halting=halting,
+                                         latent_grad_clip=arm.latent_grad_clip)
         if arm.normalize or arm.gate_lr is not None or halting:
             self.model.feedback = calibrated
+        elif arm.latent_grad_clip is not None:
+            self.model.feedback.latent_grad_clip = arm.latent_grad_clip
         if (arm.gate_lr is not None or halting) and initialize and not self.latest.exists():
             settings = json.loads((Path(initialize) / "reasoning.json").read_text())
             if settings.get("learned") or settings.get("halting"):
                 self.model.feedback = load_feedback(Path(initialize), settings, self.model)
+                self.model.feedback.latent_grad_clip = arm.latent_grad_clip
         total_steps = sum(s.updates for s in arm.stages) if suite.warmup else 0
         self.trainer = Trainer(self.model, suite.learning_rate, suite.cached,
                                gate_lr=arm.gate_lr, alignment_weight=arm.alignment_weight,
@@ -65,6 +69,10 @@ class Run:
     def new_sampler(self):
         examples = self.train[:self.stage.overfit] if self.stage.overfit else self.train
         layout = self.stage.layout
+        if self.stage.max_target_slots is not None:
+            examples = [e for e in examples if layout.target_slots(e, self.encoder) <= self.stage.max_target_slots]
+            if not examples:
+                raise ValueError("No training examples match max_target_slots")
         bucket = (lambda e: layout.target_slots(e, self.encoder)) if layout.adaptive else None
         return Sampler(examples, self.suite.seed + 1 + self.progress.stage, bucket=bucket)
 

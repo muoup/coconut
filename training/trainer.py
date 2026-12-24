@@ -10,7 +10,8 @@ from reasoning.layout import IGNORE
 @contextmanager
 def gate_metrics(feedback, metrics):
     gate = feedback.gate
-    if gate is None:
+    stopper = feedback.stopper
+    if gate is None and stopper is None:
         yield
         return
     samples = []
@@ -18,13 +19,20 @@ def gate_metrics(feedback, metrics):
     def record(module, inputs, output):
         samples.append(output.detach().sigmoid() * feedback.max_gate)
 
-    with gate.register_forward_hook(record):
+    if gate is not None:
+        with gate.register_forward_hook(record):
+            yield
+    else:
         yield
     if samples:
         values = torch.cat(samples)
         grad = torch.cat([p.grad.flatten() for p in gate.parameters()])
         metrics.update(gate_mean=values.mean().item(), gate_std=values.std(unbiased=False).item(),
                        gate_grad_norm=grad.norm().item())
+    if stopper is not None:
+        grads = [p.grad.flatten() for p in stopper.parameters() if p.grad is not None]
+        if grads:
+            metrics["stop_grad_norm"] = torch.cat(grads).norm().item()
 
 
 def cosine_warmup(warmup, total_steps, min_ratio=0.1):
@@ -44,7 +52,9 @@ class Trainer:
         self.model = model
         self.adapter_params = [p for p in model.adapter.parameters() if p.requires_grad]
         groups = [dict(params=self.adapter_params, lr=learning_rate)]
-        self.feedback_params = list(model.feedback.parameters())
+        self.gate_params = list(model.feedback.gate.parameters()) if model.feedback.gate is not None else []
+        self.stopper_params = list(model.feedback.stopper.parameters()) if model.feedback.stopper is not None else []
+        self.feedback_params = self.gate_params + self.stopper_params
         if self.feedback_params:
             groups.append(dict(params=self.feedback_params, lr=gate_lr or learning_rate, weight_decay=0.0))
         self.parameters = [param for group in groups for param in group["params"]]
@@ -102,8 +112,10 @@ class Trainer:
         if self.scheduler is not None:
             metrics["lr"] = self.optimizer.param_groups[0]["lr"]
         norm = torch.nn.utils.clip_grad_norm_(self.adapter_params, 1.0, error_if_nonfinite=True)
-        if self.feedback_params:
-            torch.nn.utils.clip_grad_norm_(self.feedback_params, 1.0, error_if_nonfinite=True)
+        if self.gate_params:
+            torch.nn.utils.clip_grad_norm_(self.gate_params, 1.0, error_if_nonfinite=True)
+        if self.stopper_params:
+            torch.nn.utils.clip_grad_norm_(self.stopper_params, 1.0, error_if_nonfinite=True)
         self.optimizer.step()
         if self.scheduler is not None:
             self.scheduler.step()

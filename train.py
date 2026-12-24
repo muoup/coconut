@@ -65,11 +65,13 @@ def main():
         for arm in saved["arms"]:
             arm.setdefault("gate_lr", None)
             arm.setdefault("max_gate", 0.4)
+            arm.setdefault("latent_grad_clip", None)
             arm.setdefault("alignment_weight", 0.0)
             arm.setdefault("kl_weight", 0.0)
             arm.setdefault("kl_temperature", 2.0)
             arm.setdefault("stop_weight", 0.0)
             for stage in arm["stages"]:
+                stage.setdefault("max_target_slots", None)
                 layout = stage["layout"]
                 layout.setdefault("compression", 0)
                 layout.setdefault("min_slots", 1)
