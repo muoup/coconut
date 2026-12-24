@@ -10,11 +10,16 @@ from reasoning.layout import LATENT, Layout
 
 
 def answer_nll(model, encoder, examples, layout, states):
-    batch = encoder.batch(examples, layout)
+    slots = [len(s) for s in states] if isinstance(states, list) else None
+    batch = encoder.batch(examples, layout, slots=slots)
     ids = batch["input_ids"].to(model.device)
     mask = batch["attention_mask"].to(model.device)
     embeddings = model.embed(ids.clamp_min(0))
-    if states is not None:
+    if isinstance(states, list):
+        nonempty = [s for s in states if len(s)]
+        if nonempty:
+            embeddings[ids == LATENT] = torch.cat(nonempty, dim=0).to(embeddings.dtype)
+    elif states is not None:
         embeddings[ids == LATENT] = states.flatten(0, 1)
     hidden = model.backbone(inputs_embeds=embeddings, attention_mask=mask, use_cache=False).last_hidden_state
     lengths = torch.tensor([len(encoder.answer(e)) for e in examples], device=model.device)
@@ -52,7 +57,8 @@ def score(task, encoder, example, layout, tokens):
 
 
 def summarize(rows, layout):
-    metrics = dict(examples=len(rows), latent_positions=layout.latents,
+    slots = mean(r["latent_slots"] for r in rows) if "latent_slots" in rows[0] else layout.slots
+    metrics = dict(examples=len(rows), latent_positions=slots if layout.adaptive else layout.latents,
                    pause_positions=layout.slots if layout.pause else 0)
     for key in rows[0]:
         if isinstance(rows[0][key], (bool, float, int)) and key not in ("row", "donor"):
@@ -68,7 +74,7 @@ def summarize(rows, layout):
         for key in ("counterfactual", "donor_answer"):
             metrics[key + "_match"] = mean(not r["truncated"] and not r["invalid"] and
                                            r["predicted"] == r[key] for r in swaps)
-    metrics["reasoning_positions"] = metrics["reasoning_tokens"] + layout.slots
+    metrics["reasoning_positions"] = metrics["reasoning_tokens"] + slots
     return metrics
 
 
@@ -82,21 +88,32 @@ def evaluate(model, encoder, task, examples, layout, limit, batch_size, *, contr
         for start in range(0, len(examples), batch_size):
             group = slice(start, start + batch_size)
             batch = examples[group]
-            change = {i: s[group] for i, s in replacements.items()}
+            change = (replacements[group] if isinstance(replacements, list)
+                      else {i: s[group] for i, s in replacements.items()})
             result = generate(model, encoder, [e.prompt for e in batch], plan, limit, replacements=change)
             if result.states is not None:
                 history.append(result.states)
             losses = answer_nll(model, encoder, batch, plan, result.states)
-            for row, (example, output, loss) in enumerate(zip(batch, result.tokens, losses, strict=True), start):
+            for idx, (example, output, loss) in enumerate(zip(batch, result.tokens, losses, strict=True)):
+                row = start + idx
                 entry = score(task, encoder, example, plan, output)
+                if isinstance(result.states, list):
+                    entry["latent_slots"] = len(result.states[idx])
                 predictions.append(dict(row=row, expected=example.answer, answer_nll=loss,
                                         **entry, **targets.get(row, {})))
             if compare_teacher:
-                hinted = answer_nll(model, encoder, batch, Layout(written_from=0), None)
+                if compare_teacher == "frozen":
+                    with model.adapter.disable_adapter():
+                        hinted = answer_nll(model, encoder, batch, Layout(written_from=0), None)
+                else:
+                    hinted = answer_nll(model, encoder, batch, Layout(written_from=0), None)
                 for prediction, loss in zip(predictions[group], hinted, strict=True):
                     prediction["teacher_nll"] = loss
         metrics = summarize(predictions, plan)
-        states = torch.cat(history) if history else None
+        if history and isinstance(history[0], list):
+            states = [s for chunk in history for s in chunk]
+        else:
+            states = torch.cat(history) if history else None
         if states is not None:
             metrics.update(diagnostics(states))
         return metrics, predictions, states

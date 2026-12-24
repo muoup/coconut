@@ -21,8 +21,11 @@ def load_base(source, device, revision=None):
 
 
 def load_feedback(path, settings, model):
-    size = model.embed.weight.size(1) if settings.get("learned") else None
-    feedback = Feedback(settings["scale"], size)
+    learned = settings.get("learned", False)
+    halting = settings.get("halting", False)
+    size = model.embed.weight.size(1) if (learned or halting) else None
+    feedback = Feedback(settings["scale"], size, max_gate=settings.get("max_gate", 0.4),
+                        gate=learned, halting=halting)
     if size:
         feedback.load_state_dict(load_file(path / "feedback.safetensors"))
     return feedback.to(model.device)
@@ -39,13 +42,14 @@ class LFM3:
         self.device = self.embed.weight.device
 
     @classmethod
-    def trainable(cls, base, rank, initialize=None):
+    def trainable(cls, base, rank, initialize=None, *, lora_dropout=0.0):
         if initialize:
             config = LoraConfig.from_pretrained(initialize)
             if config.r != rank or config.lora_alpha != 2 * rank:
                 raise ValueError("Initialization requires matching adapter rank and scale")
             return cls(PeftModel.from_pretrained(base, initialize, is_trainable=True))
-        config = LoraConfig(task_type=TaskType.CAUSAL_LM, r=rank, lora_alpha=2 * rank, target_modules="all-linear")
+        config = LoraConfig(task_type=TaskType.CAUSAL_LM, r=rank, lora_alpha=2 * rank,
+                            lora_dropout=lora_dropout, target_modules="all-linear")
         return cls(get_peft_model(base, config))
 
     def export(self, path, layout, source, revision, **metadata):
@@ -54,6 +58,10 @@ class LFM3:
                         scale=self.feedback.scale, **metadata)
         if self.feedback.gate is not None:
             settings["learned"] = True
+            settings["max_gate"] = self.feedback.max_gate
+        if self.feedback.stopper is not None:
+            settings["halting"] = True
+        if self.feedback.gate is not None or self.feedback.stopper is not None:
             save_file(self.feedback.state_dict(), path / "feedback.safetensors")
         (path / "reasoning.json").write_text(json.dumps(settings, indent=2) + "\n")
 

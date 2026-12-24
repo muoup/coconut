@@ -58,11 +58,22 @@ def main():
         saved.setdefault("preview_controls", [])
         saved.setdefault("max_minutes", None)
         saved.setdefault("validation_controls", [])
+        saved.setdefault("lora_dropout", 0.0)
+        saved.setdefault("warmup", 0)
         if config["experiment"] == "musique":
             saved["task"].setdefault("distractors", 0)
         for arm in saved["arms"]:
             arm.setdefault("gate_lr", None)
+            arm.setdefault("max_gate", 0.4)
             arm.setdefault("alignment_weight", 0.0)
+            arm.setdefault("kl_weight", 0.0)
+            arm.setdefault("kl_temperature", 2.0)
+            arm.setdefault("stop_weight", 0.0)
+            for stage in arm["stages"]:
+                layout = stage["layout"]
+                layout.setdefault("compression", 0)
+                layout.setdefault("min_slots", 1)
+                layout.setdefault("max_slots", 64)
         if saved != json.loads(json.dumps(asdict(suite))):
             parser.error("Experiment definition differs from the saved config")
     else:

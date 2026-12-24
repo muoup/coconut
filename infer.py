@@ -20,7 +20,8 @@ def main():
                       cached=not args.uncached)
     tokens = result.tokens[0]
     complete = tokens[-1] == encoder.eos
-    print(f"latents={layout.latents} generated={len(tokens)} positions={result.positions} eos={complete}")
+    used = len(result.states[0]) if isinstance(result.states, list) else layout.latents
+    print(f"latents={used} generated={len(tokens)} positions={result.positions} eos={complete}")
     print(encoder.tokenizer.decode(tokens[:-1] if complete else tokens, skip_special_tokens=False))
 
 

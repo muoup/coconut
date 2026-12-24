@@ -8,7 +8,7 @@ from torch.nn.utils.rnn import pad_sequence
 @dataclass
 class Generation:
     tokens: list[list[int]]
-    states: torch.Tensor | None
+    states: torch.Tensor | list[torch.Tensor] | None
     positions: int
     times: list[float]
 
@@ -41,11 +41,89 @@ class Decoder:
         self.cache = output.cache
 
 
+def generate_adaptive(model, encoder, decoder, layout, limit, *, replacements=None, timed=False):
+    count = decoder.hidden.size(0)
+    dtype = decoder.hidden.dtype
+    device = model.device
+    boundary = model.embed(torch.tensor(encoder.boundary[0], device=device))
+    pad = model.embed(torch.tensor(encoder.eos, device=device))
+    phase = ["think" if (replacements is None or len(replacements[i]) > 0) else "boundary" for i in range(count)]
+    thoughts = [[] for _ in range(count)]
+    outputs = [[] for _ in range(count)]
+    next_tokens = [encoder.eos] * count
+    times = []
+
+    while any(p != "done" for p in phase):
+        step = torch.empty((count, decoder.hidden.size(-1)), device=device, dtype=dtype)
+        thinking = [i for i, p in enumerate(phase) if p == "think"]
+        if thinking:
+            if replacements is not None:
+                for i in thinking:
+                    vec = replacements[i][len(thoughts[i])].to(device=device, dtype=dtype)
+                    thoughts[i].append(vec)
+                    step[i] = vec
+            else:
+                vectors = model.feedback(decoder.hidden[thinking])
+                for row, vec in zip(thinking, vectors, strict=True):
+                    thoughts[row].append(vec)
+                    step[row] = vec
+        answering = [i for i, p in enumerate(phase) if p == "answer"]
+        if answering:
+            embeds = model.embed(torch.tensor([next_tokens[i] for i in answering], device=device))
+            for row, vec in zip(answering, embeds, strict=True):
+                step[row] = vec
+        for i, p in enumerate(phase):
+            if p == "boundary":
+                step[i] = boundary
+            elif p == "done":
+                step[i] = pad
+
+        decoder.advance(step[:, None])
+
+        if thinking:
+            if replacements is not None:
+                for i in thinking:
+                    if len(thoughts[i]) == len(replacements[i]):
+                        phase[i] = "boundary"
+            else:
+                logits = (model.feedback.stop_logit(decoder.hidden[thinking]).tolist()
+                          if model.feedback.stopper is not None else None)
+                for pos, i in enumerate(thinking):
+                    used = len(thoughts[i])
+                    halt = used >= layout.max_slots or (
+                        used >= layout.min_slots and logits is not None and logits[pos] >= 0.0
+                    )
+                    if halt:
+                        phase[i] = "boundary"
+
+        predict = [i for i, p in enumerate(phase) if p in ("boundary", "answer") and i not in thinking]
+        if predict:
+            tokens = model.project(decoder.hidden[predict]).argmax(dim=-1).tolist()
+            now = perf_counter() if timed else 0.0
+            for i, token in zip(predict, tokens, strict=True):
+                outputs[i].append(token)
+                if timed and i == 0:
+                    times.append(now)
+                if token == encoder.eos or len(outputs[i]) == limit:
+                    phase[i] = "done"
+                else:
+                    phase[i] = "answer"
+                    next_tokens[i] = token
+
+    empty = decoder.hidden.new_empty((0, decoder.hidden.size(-1)))
+    states = [torch.stack(row) if row else empty for row in thoughts]
+    return Generation(outputs, states, decoder.positions, times)
+
+
 @torch.inference_mode()
 def generate(model, encoder, prompts, layout, limit, *, replacements=None, cached=True, timed=False):
     model.adapter.eval()
     ids = [torch.tensor(encoder.prompt(prompt), device=model.device) for prompt in prompts]
     decoder = Decoder(model, ids, cached)
+    if layout.adaptive or isinstance(replacements, list):
+        return generate_adaptive(model, encoder, decoder, layout, limit,
+                                 replacements=replacements if isinstance(replacements, list) else None,
+                                 timed=timed)
     thoughts = []
     for index in range(layout.latents):
         if replacements and index in replacements:

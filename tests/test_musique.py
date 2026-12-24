@@ -59,12 +59,12 @@ class MuSiQueTests(unittest.TestCase):
         for i, example in enumerate(examples):
             single = encoder.batch([example], Layout(3), distill=True)
             torch.testing.assert_close(teacher_state(model, single)[0], target[i], atol=1e-5, rtol=1e-5)
-        ce, _, alignment = training_loss(model, batch, 12)
+        step = training_loss(model, batch, 12)
         batch["input_ids"][batch["labels"].ne(-100)] = 7
-        _, _, changed = training_loss(model, batch, 12, cached=False)
-        torch.testing.assert_close(changed, alignment, atol=1e-5, rtol=1e-5)
-        self.assertTrue(alignment.requires_grad)
-        self.assertGreater(ce.item(), 0)
+        changed = training_loss(model, batch, 12, cached=False).alignment
+        torch.testing.assert_close(changed, step.alignment, atol=1e-5, rtol=1e-5)
+        self.assertTrue(step.alignment.requires_grad)
+        self.assertGreater(step.ce.item(), 0)
 
     def test_gate_and_accumulation(self):
         model, encoder = tiny()

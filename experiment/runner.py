@@ -29,16 +29,23 @@ class Run:
         random.seed(suite.seed)
         torch.manual_seed(suite.seed)
         self.latest = self.path / "latest.pt"
-        self.model = LFM3.trainable(base, suite.rank, None if self.latest.exists() else initialize)
-        calibrated = Feedback.calibrated(self.model, encoder, self.train[:32], learned=arm.gate_lr is not None)
-        if arm.normalize or arm.gate_lr is not None:
+        self.model = LFM3.trainable(base, suite.rank, None if self.latest.exists() else initialize,
+                                    lora_dropout=suite.lora_dropout)
+        halting = any(s.layout.adaptive for s in arm.stages)
+        calibrated = Feedback.calibrated(self.model, encoder, self.train[:32],
+                                         learned=arm.gate_lr is not None,
+                                         max_gate=arm.max_gate, halting=halting)
+        if arm.normalize or arm.gate_lr is not None or halting:
             self.model.feedback = calibrated
-        if arm.gate_lr is not None and initialize and not self.latest.exists():
+        if (arm.gate_lr is not None or halting) and initialize and not self.latest.exists():
             settings = json.loads((Path(initialize) / "reasoning.json").read_text())
-            if settings.get("learned"):
+            if settings.get("learned") or settings.get("halting"):
                 self.model.feedback = load_feedback(Path(initialize), settings, self.model)
+        total_steps = sum(s.updates for s in arm.stages) if suite.warmup else 0
         self.trainer = Trainer(self.model, suite.learning_rate, suite.cached,
-                               gate_lr=arm.gate_lr, alignment_weight=arm.alignment_weight)
+                               gate_lr=arm.gate_lr, alignment_weight=arm.alignment_weight,
+                               kl_weight=arm.kl_weight, kl_temperature=arm.kl_temperature,
+                               stop_weight=arm.stop_weight, warmup=suite.warmup, total_steps=total_steps)
         self.progress = Progress()
         self.best = None
         sampler_state = None
@@ -57,7 +64,19 @@ class Run:
 
     def new_sampler(self):
         examples = self.train[:self.stage.overfit] if self.stage.overfit else self.train
-        return Sampler(examples, self.suite.seed + 1 + self.progress.stage)
+        layout = self.stage.layout
+        bucket = (lambda e: layout.target_slots(e, self.encoder)) if layout.adaptive else None
+        return Sampler(examples, self.suite.seed + 1 + self.progress.stage, bucket=bucket)
+
+    def teacher_mode(self):
+        if self.arm.kl_weight:
+            return "frozen"
+        return bool(self.arm.alignment_weight)
+
+    def distill_mode(self):
+        if self.arm.kl_weight:
+            return "kl"
+        return bool(self.arm.alignment_weight)
 
     def event(self, split, **kwargs):
         return dict(arm=self.arm.name, stage=self.stage.name, update=self.progress.update, split=split, **kwargs)
@@ -68,7 +87,7 @@ class Run:
         examples = self.train[:stage.overfit] if stage.overfit else self.validation
         split = "overfit" if stage.overfit else "validation"
         results = evaluate(self.model, self.encoder, suite.task, examples, stage.layout, suite.limit,
-                           suite.eval_batch_size, teacher=bool(self.arm.alignment_weight),
+                           suite.eval_batch_size, teacher=self.teacher_mode(),
                            controls=suite.validation_controls)
         _, normal, rows = next(results)
         self.recorder.record(self.event(split, condition="normal"), normal, rows)
@@ -117,7 +136,7 @@ class Run:
         suite = self.suite
         results = evaluate(self.model, self.encoder, suite.task, self.validation, self.stage.layout,
                            suite.limit, suite.eval_batch_size, controls=suite.preview_controls,
-                           teacher=bool(self.arm.alignment_weight))
+                           teacher=self.teacher_mode())
         for condition, metrics, rows in results:
             if condition == "normal" and self.progress.step % suite.interval == 0:
                 continue
@@ -128,8 +147,9 @@ class Run:
         suite = self.suite
         progress = self.progress
         start = perf_counter()
+        distill = self.distill_mode()
         batches = [self.encoder.batch(self.sampler.draw(suite.batch_size), self.stage.layout,
-                                      distill=bool(self.arm.alignment_weight))
+                                      distill=distill)
                    for _ in range(suite.accumulation)]
         progress.step += 1
         progress.update += 1

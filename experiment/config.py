@@ -28,16 +28,28 @@ class Arm:
     parent: str | None = None
     normalize: bool = False
     gate_lr: float | None = None
+    max_gate: float = 0.4
     alignment_weight: float = 0.0
+    kl_weight: float = 0.0
+    kl_temperature: float = 2.0
+    stop_weight: float = 0.0
 
     def __post_init__(self):
         if self.gate_lr is not None and (self.gate_lr <= 0 or self.normalize):
             raise ValueError("Choose a positive gate learning rate or fixed normalization")
-        if self.alignment_weight < 0:
-            raise ValueError("Alignment weight must be nonnegative")
-        if self.alignment_weight and any(not s.layout.latents or s.layout.written_from is not None
-                                         for s in self.stages):
-            raise ValueError("Alignment requires a fully latent student")
+        if not 0 < self.max_gate <= 1:
+            raise ValueError("Max gate must be in (0, 1]")
+        if self.alignment_weight < 0 or self.kl_weight < 0 or self.stop_weight < 0:
+            raise ValueError("Loss weights must be nonnegative")
+        if self.kl_temperature <= 0:
+            raise ValueError("KL temperature must be positive")
+        if self.alignment_weight and self.kl_weight:
+            raise ValueError("Choose alignment or KL distillation, not both")
+        if (self.alignment_weight or self.kl_weight) and any(not s.layout.latents or s.layout.written_from is not None
+                                                             for s in self.stages):
+            raise ValueError("Distillation requires a fully latent student")
+        if self.stop_weight and any(not s.layout.adaptive for s in self.stages):
+            raise ValueError("Halting loss requires an adaptive layout")
 
 
 @dataclass(frozen=True)
@@ -55,6 +67,8 @@ class Suite:
     eval_batch_size: int = 16
     learning_rate: float = 1e-4
     rank: int = 16
+    lora_dropout: float = 0.0
+    warmup: int = 0
     limit: int = 12
     cached: bool = True
     benchmark_size: int = 4
@@ -70,6 +84,8 @@ class Suite:
         if min(self.train_size, self.interval, self.patience, self.batch_size, self.accumulation,
                self.eval_batch_size, self.learning_rate, self.rank, self.limit) <= 0:
             raise ValueError("Use positive sizes, learning rate and limits")
+        if not 0 <= self.lora_dropout < 1 or self.warmup < 0:
+            raise ValueError("Invalid dropout or warmup")
         if self.benchmark_size < 0 or not self.arms:
             raise ValueError("Use a nonnegative benchmark size and at least one arm")
         names = set()

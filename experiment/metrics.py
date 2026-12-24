@@ -67,8 +67,12 @@ class Recorder:
                 for row in rows:
                     print(json.dumps({**event, **row}), file=stream)
         if event["split"] != "train" or event["update"] == 1 or event["update"] % 10 == 0:
-            keys = ("loss", "answer_ce", "alignment_loss", "gate_mean", "gate_std", "gate_grad_norm",
-                    "seconds", "accuracy", "answer_nll", "teacher_nll", "truncated", "recovery", "counterfactual_match",
-                    "median_latency_ms")
+            keys = ("loss", "answer_ce", "kl_loss", "alignment_loss", "stop_loss", "lr",
+                    "gate_mean", "gate_std", "gate_grad_norm", "seconds",
+                    "accuracy", "answer_nll", "teacher_nll", "truncated",
+                    "mean_latent_slots", "cross_example_cosine_mean",
+                    "openthink_accuracy", "musique_accuracy", "traversal_accuracy",
+                    "openthink_answer_nll", "musique_answer_nll", "traversal_answer_nll",
+                    "recovery", "counterfactual_match", "median_latency_ms")
             values = " ".join(f"{k}={metrics[k]:.4g}" for k in keys if k in metrics)
             print(*event.values(), values, flush=True)

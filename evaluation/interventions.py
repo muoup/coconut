@@ -1,9 +1,11 @@
 from dataclasses import replace
 
+from reasoning.layout import Layout
+
 
 def interventions(task, examples, layout, states):
-    yield "deleted", replace(layout, slots=0), {}, {}
-    yield "zeroed", layout, {i: s.new_zeros(s.shape) for i, s in enumerate(states.unbind(1))}, {}
+    deleted = Layout() if layout.adaptive else replace(layout, slots=0)
+    yield "deleted", deleted, {}, {}
     groups = {}
     for index, example in enumerate(examples):
         groups.setdefault(example.metadata.get("source"), []).append(index)
@@ -11,6 +13,11 @@ def interventions(task, examples, layout, states):
     for indices in groups.values():
         for i, index in enumerate(indices):
             order[index] = indices[i - 1]
+    if isinstance(states, list):
+        yield "zeroed", layout, [s.new_zeros(s.shape) for s in states], {}
+        yield "shuffled", layout, [states[donor] for donor in order], {}
+        return
+    yield "zeroed", layout, {i: s.new_zeros(s.shape) for i, s in enumerate(states.unbind(1))}, {}
     yield "shuffled", layout, {i: s[order] for i, s in enumerate(states.unbind(1))}, {}
     yield "mean", layout, {i: s.mean(0).expand_as(s) for i, s in enumerate(states.unbind(1))}, {}
     for slot, values in enumerate(states.unbind(1)):

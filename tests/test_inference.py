@@ -22,10 +22,10 @@ class InferenceTests(unittest.TestCase):
             losses = answer_nll(model, encoder, examples, layout, output.states)
             batch = encoder.batch(examples, layout)
             count = batch["labels"].ne(IGNORE).sum().item()
-            loss, thoughts, _ = training_loss(model, batch, count)
-            self.assertAlmostEqual(loss.item(), sum(losses) / count, places=5)
-            if thoughts:
-                torch.testing.assert_close(torch.stack(thoughts, dim=1), output.states, atol=2e-5, rtol=2e-5)
+            step = training_loss(model, batch, count)
+            self.assertAlmostEqual(step.ce.item(), sum(losses) / count, places=5)
+            if step.thoughts:
+                torch.testing.assert_close(torch.stack(step.thoughts, dim=1), output.states, atol=2e-5, rtol=2e-5)
 
     def test_cache_and_padding(self):
         model, encoder = tiny()

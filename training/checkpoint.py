@@ -31,7 +31,9 @@ def restore_weights(model, state):
 def save(path, trainer, progress, sampler, recorder, best):
     model = trainer.model
     state = dict(progress=asdict(progress), sampler=sampler.state_dict(), optimizer=trainer.optimizer.state_dict(),
-                 adapter=parameters(model), scale=model.feedback.scale, best=best, logs=recorder.offsets(),
+                 scheduler=trainer.scheduler.state_dict() if trainer.scheduler is not None else None,
+                 adapter=parameters(model), scale=model.feedback.scale, max_gate=model.feedback.max_gate,
+                 best=best, logs=recorder.offsets(),
                  random=random.getstate(), torch_rng=torch.get_rng_state(),
                  cuda_rng=torch.cuda.get_rng_state() if model.device.type == "cuda" else None)
     temp = path.with_suffix(".tmp")
@@ -43,7 +45,11 @@ def resume(path, trainer, recorder):
     state = torch.load(path, weights_only=True, map_location="cpu")
     restore_weights(trainer.model, state["adapter"])
     trainer.model.feedback.scale = state["scale"]
+    if "max_gate" in state:
+        trainer.model.feedback.max_gate = state["max_gate"]
     trainer.optimizer.load_state_dict(state["optimizer"])
+    if trainer.scheduler is not None and state.get("scheduler") is not None:
+        trainer.scheduler.load_state_dict(state["scheduler"])
     random.setstate(state["random"])
     torch.set_rng_state(state["torch_rng"])
     if trainer.model.device.type == "cuda" and state["cuda_rng"] is not None:
