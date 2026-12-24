@@ -15,7 +15,7 @@ from experiment.metrics import prepare
 from experiment.runner import Run
 from helpers import tiny
 from model.inference import generate
-from model.lfm3 import load_export
+from model.lfm3 import load_export, load_feedback
 from reasoning.coconut import diagnostics, teacher_logits, training_loss
 from reasoning.feedback import Feedback
 from reasoning.layout import Layout
@@ -189,10 +189,11 @@ class MixedTests(unittest.TestCase):
         self.assertEqual((diag["min_latent_slots"], diag["max_latent_slots"]), (1, 5))
         controls = dict((name, (plan, change))
                         for name, plan, change, _ in interventions(Traversal(), examples, layout, mixed_states))
-        self.assertEqual([len(s) for s in controls["shuffled"][1]], [5, 1])
+        self.assertEqual([len(s) for s in controls["shuffled"][1]], [1, 5])
 
         arm = Arm("learned", (Stage("mixed", Layout(compression=2, min_slots=1, max_slots=4), 4),),
-                  gate_lr=1e-4, max_gate=0.4, kl_weight=0.5, kl_temperature=2.0, stop_weight=0.2)
+                  gate_lr=1e-4, max_gate=0.4, kl_weight=0.1, teacher_ce_weight=0.3, stop_weight=0.2,
+                  stop_lr=3e-4, rms_features=True)
         suite = Suite(Traversal(), (arm,), train_size=8, validation_size=2, test_size=2, rank=4,
                       lora_dropout=0.0, warmup=2, interval=2, accumulation=2, benchmark_size=0,
                       validation_controls=("deleted", "shuffled"))
@@ -222,6 +223,16 @@ class MixedTests(unittest.TestCase):
             self.assertEqual(settings["max_gate"], 0.4)
             self.assertTrue(exp_layout.adaptive)
             self.assertIsNotNone(exported.feedback.stopper)
+            self.assertTrue(exported.feedback.rms_features)
+            rescaled = load_feedback(resumed.path / "export", settings, exported, rms_features=False)
+            self.assertEqual(settings["answer_prefix"], "")
+            probe = torch.randn(3, 32)
+            self.assertEqual(exported.feedback.feature_scale, 32 ** 0.5)
+            with torch.no_grad():
+                expected = exported.feedback.stopper(torch.nn.functional.normalize(probe) * 32 ** 0.5)
+                torch.testing.assert_close(exported.feedback.stop_logit(probe), expected.squeeze(-1))
+                torch.testing.assert_close(rescaled.stop_logit(probe), exported.feedback.stop_logit(probe))
+                torch.testing.assert_close(rescaled(probe), exported.feedback(probe))
 
     def test_latent_grad_clip_and_short_stage_curriculum(self):
         model, encoder = tiny()
@@ -229,6 +240,7 @@ class MixedTests(unittest.TestCase):
         batch = encoder.batch([Example("abc", "d", (Step("12345678"),))], Layout(6), distill="kl")
         step = training_loss(model, batch, 2, diagnose=True)
         step.ce.backward()
+        self.assertGreater(max(step.unclipped_norms).item(), 0.01)
         for thought in step.thoughts:
             self.assertLessEqual(thought.grad.float().norm(dim=-1).max().item(), 0.01 + 1e-5)
 
@@ -263,3 +275,6 @@ class MixedTests(unittest.TestCase):
             self.assertTrue(all(layout.target_slots(e, enc) <= 3 for e in run.sampler.examples))
             self.assertEqual(run.fit(float("inf")), "complete")
             self.assertEqual(len(run.sampler.examples), 8)
+            for name, cap in (("short", 3), ("mixed", 8)):
+                settings = json.loads((run.path / name / "reasoning.json").read_text())
+                self.assertEqual(settings["layout"]["max_slots"], cap)

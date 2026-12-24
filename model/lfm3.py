@@ -20,14 +20,23 @@ def load_base(source, device, revision=None):
     return base.to(device), Encoder(tokenizer), revision
 
 
-def load_feedback(path, settings, model):
+def load_feedback(path, settings, model, *, rms_features=None):
     learned = settings.get("learned", False)
     halting = settings.get("halting", False)
     size = model.embed.weight.size(1) if (learned or halting) else None
+    saved_rms = settings.get("rms_features", False)
+    if rms_features is None:
+        rms_features = saved_rms
     feedback = Feedback(settings["scale"], size, max_gate=settings.get("max_gate", 0.4),
-                        gate=learned, halting=halting)
+                        gate=learned, halting=halting, rms_features=rms_features)
     if size:
-        feedback.load_state_dict(load_file(path / "feedback.safetensors"))
+        weights = load_file(path / "feedback.safetensors")
+        if rms_features != saved_rms:
+            ratio = size ** (-0.5 if rms_features else 0.5)
+            for name in ("gate.weight", "stopper.weight"):
+                if name in weights:
+                    weights[name] = weights[name] * ratio
+        feedback.load_state_dict(weights)
     return feedback.to(model.device)
 
 
@@ -52,16 +61,17 @@ class LFM3:
                             lora_dropout=lora_dropout, target_modules="all-linear")
         return cls(get_peft_model(base, config))
 
-    def export(self, path, layout, source, revision, **metadata):
+    def export(self, path, layout, source, revision, *, answer_prefix="", **metadata):
         self.adapter.save_pretrained(path, save_embedding_layers=False)
         settings = dict(source=source, revision=revision, layout=asdict(layout),
-                        scale=self.feedback.scale, **metadata)
+                        scale=self.feedback.scale, answer_prefix=answer_prefix, **metadata)
         if self.feedback.gate is not None:
             settings["learned"] = True
             settings["max_gate"] = self.feedback.max_gate
         if self.feedback.stopper is not None:
             settings["halting"] = True
         if self.feedback.gate is not None or self.feedback.stopper is not None:
+            settings["rms_features"] = self.feedback.rms_features
             save_file(self.feedback.state_dict(), path / "feedback.safetensors")
         (path / "reasoning.json").write_text(json.dumps(settings, indent=2) + "\n")
 
@@ -69,6 +79,7 @@ class LFM3:
 def load_export(path, device):
     settings = json.loads((path / "reasoning.json").read_text())
     base, encoder, _ = load_base(settings["source"], device, settings["revision"])
+    encoder.answer_prefix = settings.get("answer_prefix", " ")
     adapter = PeftModel.from_pretrained(base, path).eval()
     model = LFM3(adapter)
     model.feedback = load_feedback(path, settings, model)

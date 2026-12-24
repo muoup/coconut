@@ -13,15 +13,24 @@ The notebook retains Colab's CUDA build of PyTorch. Local versions are in [requi
 
 ## Mixed reasoning
 
-[The mixed run](experiments/mixed.py) starts a fresh adapter on LFM3-1.7B. It uses four latent positions, eight examples per update, a gate learning rate of 0.0001 and the same answer and alignment losses as the smoke test. The 6,000 training examples repeat in shuffled order. Validation uses 96 questions and the reserved test set uses 480.
+[The mixed run](experiments/mixed.py) trains one shared LoRA adapter on LFM3-1.7B. Use a new run name such as `mixed-joint-001`. To resume an older experiment, use the source archive saved with its checkpoint.
 
-- [OpenThink](https://huggingface.co/datasets/slmconsortium/OpenThink) contributes 4,000 short-answer examples. We keep agreement-checked rows, remove the final-answer section and concluding sentence, and stop before earlier literal answer occurrences. Paraphrases can still give away the answer. Scoring ignores case, whitespace and trailing periods.
-- MuSiQue contributes 1,500 two-hop questions. A random distractor joins the two shuffled supporting paragraphs. Prompts are capped at 448 tokens.
-- Traversal contributes 500 four-hop problems. The teacher sees the three intermediate letters.
+- [OpenThink](https://huggingface.co/datasets/slmconsortium/OpenThink) contributes 12,000 short-answer examples. We keep agreement-checked rows, remove the final-answer section and concluding sentence, and stop before earlier literal answer occurrences. Paraphrases can still give away the answer.
+- MuSiQue contributes 4,500 two-hop questions. A random distractor joins the two shuffled supporting paragraphs. Prompts are capped at 448 tokens.
+- Traversal contributes 1,500 four-hop problems. The teacher sees the three intermediate letters.
 
-Every 100 updates, the runner evaluates normal, deleted and within-source shuffled feedback, records per-source results and saves a checkpoint. The best validation adapter goes to `learned/export`. A pause saves the current state in `learned/latest.pt` and inference weights in `learned/preview`. The runner finishes an active update or validation pass before pausing. A runtime crash can lose work since the last save.
+The teacher reads the supplied hint. The student substitutes recurrent vectors. Both predict the answer immediately after `</think>`. The training loss is student answer CE + 0.3 × teacher answer CE + 0.1 × KL + 0.2 × stop loss. Only answer tokens and EOS contribute to CE and KL. The KL term uses temperature 2 and detached teacher predictions. The teacher backward pass runs first so the student can reuse activation memory. Both passes contribute to one optimizer update. Base weights stay frozen.
 
-The mixed experiment stops after 180 cumulative minutes or 4,500 updates. The time budget includes periodic validation and excludes setup and paused time. The last operation and writes can run past the deadline. Set `minutes` lower to schedule a shorter session. A terminal `timed_out` run has used its budget. Use a fresh name to start another run.
+The target is one slot per two **hint** tokens, rounded up. The first 400 updates sample questions requiring up to 16 slots. The next 1,850 allow up to 64. Validation and exports use the active stage cap. Microbatches group equal lengths, with up to eight questions per optimizer update. The gate and stop head use RMS-scaled directions with learning rates of 0.0001 and 0.0003 respectively. The gate starts at 0.15 and is capped at 0.4.
+
+Every 100 updates and at stage ends, the runner evaluates 96 held-out questions. The test split has 480. Only normal accuracy selects the best adapter per stage.
+
+- **Normal** uses the learned stop decision. Compare `mean_latent_slots` with `target_slots`, `slot_mae` and `at_cap`. Training logs report the mean stop probability at final and earlier slots. Diagnostic updates log per-slot gradient norms before and after clipping on the first microbatch.
+- **Oracle** uses the target length, including the stage cap, and computes the student's own latent states. Only the length comes from the annotation. This diagnostic measures the effect of supplying the training budget. It cannot establish optimal depth or deployment accuracy. `target_clipped` is the fraction of questions whose uncapped target exceeds the stage cap.
+- **Shuffled** and **oracle_shuffled** exchange complete histories within the same source and length. Unmatched rows keep their states. `shuffle_coverage` reports the fraction exchanged. Positive `shuffle_nll_increase` and `shuffle_accuracy_drop` indicate harm from shuffling among exchanged rows, relative to the corresponding intact run.
+- **Deleted** removes all slots. Compare it to normal to check whether extra computation helps.
+
+A pause saves `learned/latest.pt` and inference weights in `learned/preview`. The best adapter from the latest evaluated stage goes to `learned/export`. A crash can lose work since the last save. The mixed experiment stops after 180 cumulative minutes or 2,250 updates. The time budget includes validation and excludes setup and paused time. The last operation and writes can run past the deadline. Set `minutes` lower for a shorter session. A terminal `timed_out` run has used its budget.
 
 ## MuSiQue smoke test
 
@@ -37,8 +46,8 @@ The mixed experiment stops after 180 cumulative minutes or 4,500 updates. The ti
 
 ```sh
 python -m unittest discover -s tests
-python train.py --experiment mixed --output runs/mixed-001 --device cuda
-python train.py --resume runs/mixed-001 --device cuda
+python train.py --experiment mixed --output runs/mixed-joint-001 --device cuda
+python train.py --resume runs/mixed-joint-001 --device cuda
 python train.py --experiment musique --output runs/musique-smoke --device cuda --minutes 5
 python train.py --experiment traversal --output runs/pilot --device cuda --minutes 30
 python train.py --resume runs/pilot --device cuda --minutes 30

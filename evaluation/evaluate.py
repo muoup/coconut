@@ -3,7 +3,7 @@ from statistics import mean
 import torch
 from torch.nn import functional as F
 
-from evaluation.interventions import interventions
+from evaluation.interventions import interventions, shuffle
 from model.inference import generate
 from reasoning.coconut import diagnostics
 from reasoning.layout import LATENT, Layout
@@ -67,7 +67,10 @@ def summarize(rows, layout):
     for source in sources:
         subset = [row for row in rows if row["source"] == source]
         metrics[f"{source}_accuracy"] = mean(row["correct"] for row in subset)
-        metrics[f"{source}_answer_nll"] = mean(row["answer_nll"] for row in subset)
+        for key in ("answer_nll", "teacher_nll", "latent_slots", "target_slots", "slot_mae", "at_cap",
+                    "target_clipped", "shuffle_coverage"):
+            if key in subset[0]:
+                metrics[f"{source}_{key}"] = mean(row[key] for row in subset)
     swaps = [r for r in rows if "counterfactual" in r]
     if swaps:
         metrics["eligible"] = len(swaps)
@@ -78,19 +81,31 @@ def summarize(rows, layout):
     return metrics
 
 
+def shuffle_effect(metrics, baseline, changed):
+    pairs = [(a, b) for a, b in zip(baseline, changed, strict=True) if b.get("shuffle_coverage")]
+    if pairs:
+        metrics["shuffle_nll_increase"] = mean(b["answer_nll"] - a["answer_nll"] for a, b in pairs)
+        metrics["shuffle_accuracy_drop"] = mean(a["correct"] - b["correct"] for a, b in pairs)
+
+
 @torch.inference_mode()
 def evaluate(model, encoder, task, examples, layout, limit, batch_size, *, controls=False, prefixes=False,
              teacher=False):
     model.adapter.eval()
 
-    def run(plan, replacements, targets, *, compare_teacher=False):
+    annotated = layout.adaptive and all(e.steps for e in examples)
+    required = [layout.required_slots(e, encoder) for e in examples] if annotated else []
+    budgets = [min(layout.max_slots, n) for n in required]
+
+    def run(plan, replacements, targets, *, compare_teacher=False, oracle=False):
         predictions, history = [], []
         for start in range(0, len(examples), batch_size):
             group = slice(start, start + batch_size)
             batch = examples[group]
             change = (replacements[group] if isinstance(replacements, list)
                       else {i: s[group] for i, s in replacements.items()})
-            result = generate(model, encoder, [e.prompt for e in batch], plan, limit, replacements=change)
+            result = generate(model, encoder, [e.prompt for e in batch], plan, limit,
+                              replacements=change or None, forced_slots=budgets[group] if oracle else None)
             if result.states is not None:
                 history.append(result.states)
             losses = answer_nll(model, encoder, batch, plan, result.states)
@@ -98,7 +113,11 @@ def evaluate(model, encoder, task, examples, layout, limit, batch_size, *, contr
                 row = start + idx
                 entry = score(task, encoder, example, plan, output)
                 if isinstance(result.states, list):
-                    entry["latent_slots"] = len(result.states[idx])
+                    used = len(result.states[idx])
+                    entry.update(latent_slots=used, at_cap=used == plan.max_slots)
+                    if budgets:
+                        entry.update(target_slots=budgets[row], slot_mae=abs(used - budgets[row]),
+                                     target_clipped=required[row] > plan.max_slots)
                 predictions.append(dict(row=row, expected=example.answer, answer_nll=loss,
                                         **entry, **targets.get(row, {})))
             if compare_teacher:
@@ -118,14 +137,24 @@ def evaluate(model, encoder, task, examples, layout, limit, batch_size, *, contr
             metrics.update(diagnostics(states))
         return metrics, predictions, states
 
-    metrics, predictions, states = run(layout, {}, {}, compare_teacher=teacher)
-    yield "normal", metrics, predictions
+    metrics, normal, states = run(layout, {}, {}, compare_teacher=teacher)
+    yield "normal", metrics, normal
     if controls and states is not None:
         for name, plan, change, targets in interventions(task, examples, layout, states):
             if controls is not True and name not in controls:
                 continue
             metrics, predictions, _ = run(plan, change, targets)
+            if name == "shuffled" and layout.adaptive:
+                shuffle_effect(metrics, normal, predictions)
             yield name, metrics, predictions
+        if annotated and (controls is True or "oracle" in controls or "oracle_shuffled" in controls):
+            metrics, oracle, states = run(layout, {}, {}, oracle=True)
+            if controls is True or "oracle" in controls:
+                yield "oracle", metrics, oracle
+            if controls is True or "oracle_shuffled" in controls:
+                metrics, predictions, _ = run(layout, *shuffle(examples, states))
+                shuffle_effect(metrics, oracle, predictions)
+                yield "oracle_shuffled", metrics, predictions
     if prefixes and layout.slots:
         for k in range(1, min(layout.slots, min(len(e.steps) for e in examples) - 1) + 1):
             if k == layout.written_from:

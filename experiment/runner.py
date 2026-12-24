@@ -35,7 +35,7 @@ class Run:
         calibrated = Feedback.calibrated(self.model, encoder, self.train[:32],
                                          learned=arm.gate_lr is not None,
                                          max_gate=arm.max_gate, halting=halting,
-                                         latent_grad_clip=arm.latent_grad_clip)
+                                         latent_grad_clip=arm.latent_grad_clip, rms_features=arm.rms_features)
         if arm.normalize or arm.gate_lr is not None or halting:
             self.model.feedback = calibrated
         elif arm.latent_grad_clip is not None:
@@ -43,12 +43,14 @@ class Run:
         if (arm.gate_lr is not None or halting) and initialize and not self.latest.exists():
             settings = json.loads((Path(initialize) / "reasoning.json").read_text())
             if settings.get("learned") or settings.get("halting"):
-                self.model.feedback = load_feedback(Path(initialize), settings, self.model)
+                self.model.feedback = load_feedback(Path(initialize), settings, self.model,
+                                                    rms_features=arm.rms_features)
                 self.model.feedback.latent_grad_clip = arm.latent_grad_clip
         total_steps = sum(s.updates for s in arm.stages) if suite.warmup else 0
         self.trainer = Trainer(self.model, suite.learning_rate, suite.cached,
                                gate_lr=arm.gate_lr, alignment_weight=arm.alignment_weight,
                                kl_weight=arm.kl_weight, kl_temperature=arm.kl_temperature,
+                               teacher_ce_weight=arm.teacher_ce_weight, stop_lr=arm.stop_lr,
                                stop_weight=arm.stop_weight, warmup=suite.warmup, total_steps=total_steps)
         self.progress = Progress()
         self.best = None
@@ -77,12 +79,14 @@ class Run:
         return Sampler(examples, self.suite.seed + 1 + self.progress.stage, bucket=bucket)
 
     def teacher_mode(self):
+        if self.arm.teacher_ce_weight:
+            return True
         if self.arm.kl_weight:
             return "frozen"
         return bool(self.arm.alignment_weight)
 
     def distill_mode(self):
-        if self.arm.kl_weight:
+        if self.arm.kl_weight or self.arm.teacher_ce_weight:
             return "kl"
         return bool(self.arm.alignment_weight)
 
@@ -94,7 +98,7 @@ class Run:
         stage = self.stage
         examples = self.train[:stage.overfit] if stage.overfit else self.validation
         split = "overfit" if stage.overfit else "validation"
-        results = evaluate(self.model, self.encoder, suite.task, examples, stage.layout, suite.limit,
+        results = evaluate(self.model, self.encoder, suite.task, examples, stage.inference_layout, suite.limit,
                            suite.eval_batch_size, teacher=self.teacher_mode(),
                            controls=suite.validation_controls)
         _, normal, rows = next(results)
@@ -108,7 +112,8 @@ class Run:
         return normal
 
     def export(self, path, stage, update):
-        self.model.export(path, stage.layout, self.config["source"], self.config["revision"],
+        self.model.export(path, stage.inference_layout, self.config["source"], self.config["revision"],
+                          answer_prefix=self.encoder.answer_prefix,
                           experiment=self.config["experiment"], arm=self.arm.name, stage=stage.name,
                           update=update, limit=self.suite.limit)
 
@@ -123,14 +128,14 @@ class Run:
         if not stage.overfit:
             event = dict(arm=self.arm.name, stage=stage.name, update=self.best["update"])
             if stage.layout.latents and not suite.validation_controls:
-                results = evaluate(self.model, self.encoder, suite.task, self.validation, stage.layout,
+                results = evaluate(self.model, self.encoder, suite.task, self.validation, stage.inference_layout,
                                    suite.limit, suite.eval_batch_size, controls=True, prefixes=True)
                 for condition, metrics, rows in results:
                     if condition != "normal":
                         self.recorder.record(dict(**event, split="validation", condition=condition), metrics, rows)
             if suite.benchmark_size:
                 prompts = [e.prompt for e in self.validation[:suite.benchmark_size]]
-                metrics = benchmark(self.model, self.encoder, prompts, stage.layout, suite.limit)
+                metrics = benchmark(self.model, self.encoder, prompts, stage.inference_layout, suite.limit)
                 self.recorder.record(dict(**event, split="benchmark"), metrics)
         if progress.status != "running":
             self.export(self.path / "export", stage, self.best["update"])
@@ -142,7 +147,7 @@ class Run:
 
     def preview(self):
         suite = self.suite
-        results = evaluate(self.model, self.encoder, suite.task, self.validation, self.stage.layout,
+        results = evaluate(self.model, self.encoder, suite.task, self.validation, self.stage.inference_layout,
                            suite.limit, suite.eval_batch_size, controls=suite.preview_controls,
                            teacher=self.teacher_mode())
         for condition, metrics, rows in results:

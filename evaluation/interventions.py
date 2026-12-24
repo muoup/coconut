@@ -3,22 +3,31 @@ from dataclasses import replace
 from reasoning.layout import Layout
 
 
-def interventions(task, examples, layout, states):
-    deleted = Layout() if layout.adaptive else replace(layout, slots=0)
-    yield "deleted", deleted, {}, {}
+def shuffle(examples, states):
     groups = {}
-    for index, example in enumerate(examples):
-        groups.setdefault(example.metadata.get("source"), []).append(index)
+    for i, example in enumerate(examples):
+        length = len(states[i]) if isinstance(states, list) else None
+        groups.setdefault((example.metadata.get("source"), length), []).append(i)
     order = list(range(len(examples)))
     for indices in groups.values():
         for i, index in enumerate(indices):
             order[index] = indices[i - 1]
     if isinstance(states, list):
+        targets = {i: dict(donor=donor if donor != i else None, shuffle_coverage=donor != i)
+                   for i, donor in enumerate(order)}
+        return [states[donor] for donor in order], targets
+    return {i: s[order] for i, s in enumerate(states.unbind(1))}, {}
+
+
+def interventions(task, examples, layout, states):
+    deleted = Layout() if layout.adaptive else replace(layout, slots=0)
+    yield "deleted", deleted, {}, {}
+    if isinstance(states, list):
         yield "zeroed", layout, [s.new_zeros(s.shape) for s in states], {}
-        yield "shuffled", layout, [states[donor] for donor in order], {}
+        yield "shuffled", layout, *shuffle(examples, states)
         return
     yield "zeroed", layout, {i: s.new_zeros(s.shape) for i, s in enumerate(states.unbind(1))}, {}
-    yield "shuffled", layout, {i: s[order] for i, s in enumerate(states.unbind(1))}, {}
+    yield "shuffled", layout, *shuffle(examples, states)
     yield "mean", layout, {i: s.mean(0).expand_as(s) for i, s in enumerate(states.unbind(1))}, {}
     for slot, values in enumerate(states.unbind(1)):
         donors = []

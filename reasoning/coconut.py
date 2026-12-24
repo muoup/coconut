@@ -1,4 +1,6 @@
+from contextlib import nullcontext
 from dataclasses import dataclass
+from functools import partial
 
 import torch
 from torch.nn import functional as F
@@ -14,6 +16,7 @@ class StepLoss:
     alignment: torch.Tensor | None = None
     kl: torch.Tensor | None = None
     stop: torch.Tensor | None = None
+    unclipped_norms: list[torch.Tensor] | None = None
 
 
 def full_forward(backbone, embeddings, positions, attention_mask, feedback):
@@ -40,13 +43,13 @@ def teacher_state(model, batch):
     return output.last_hidden_state[torch.arange(len(ids), device=model.device), lengths - 1].float()
 
 
-@torch.no_grad()
-def teacher_logits(model, batch):
+def teacher_logits(model, batch, *, trainable=False):
     ids = batch["teacher_ids"].to(model.device)
     mask = batch["teacher_mask"].to(model.device)
     labels = batch["teacher_labels"][:, 1:]
     rows, columns = labels.ne(IGNORE).nonzero(as_tuple=True)
-    with model.adapter.disable_adapter():
+    adapter = nullcontext() if trainable else model.adapter.disable_adapter()
+    with adapter, torch.set_grad_enabled(trainable and torch.is_grad_enabled()):
         hidden = model.backbone(input_ids=ids, attention_mask=mask, use_cache=False).last_hidden_state
         return model.project(hidden[rows.to(model.device), columns.to(model.device)]).float()
 
@@ -63,9 +66,11 @@ def halting_loss(model, hidden, positions):
     return 0.5 * cont + 0.5 * halt
 
 
-def training_loss(model, batch, targets, *, cached=True, diagnose=False, temperature=2.0):
+def training_loss(model, batch, targets, *, cached=True, diagnose=False, temperature=2.0,
+                  teacher_scores=None):
     teacher = teacher_state(model, batch) if "teacher_lengths" in batch else None
-    t_logits = teacher_logits(model, batch) if "teacher_labels" in batch else None
+    if temperature is not None and teacher_scores is None and "teacher_labels" in batch:
+        teacher_scores = teacher_logits(model, batch)
     ids = batch["input_ids"]
     slots = ids.eq(LATENT)
     counts = slots.sum(dim=1)
@@ -75,7 +80,9 @@ def training_loss(model, batch, targets, *, cached=True, diagnose=False, tempera
     embeddings = model.embed(ids.clamp_min(0).to(model.device))
     mask = batch["attention_mask"].to(model.device)
     forward = cached_forward if cached and positions.size(1) else full_forward
-    hidden, thoughts = forward(model.backbone, embeddings, positions, mask, model.feedback)
+    norms = [] if diagnose and model.feedback.latent_grad_clip else None
+    feedback = partial(model.feedback, unclipped_norms=norms) if norms is not None else model.feedback
+    hidden, thoughts = forward(model.backbone, embeddings, positions, mask, feedback)
     if diagnose:
         for thought in thoughts:
             thought.retain_grad()
@@ -91,14 +98,14 @@ def training_loss(model, batch, targets, *, cached=True, diagnose=False, tempera
         student = hidden[torch.arange(len(ids), device=model.device), boundary].float()
         alignment = 1 - F.cosine_similarity(student, teacher, dim=-1)
     kl = None
-    if t_logits is not None:
-        t_log_probs = F.log_softmax(t_logits / temperature, dim=-1)
+    if temperature is not None and teacher_scores is not None:
+        t_log_probs = F.log_softmax(teacher_scores.detach() / temperature, dim=-1)
         s_log_probs = F.log_softmax(logits.float() / temperature, dim=-1)
         kl = F.kl_div(s_log_probs, t_log_probs, log_target=True, reduction="sum") * (temperature ** 2) / targets
     stop = None
     if model.feedback.stopper is not None and positions.size(1):
         stop = halting_loss(model, hidden, positions)
-    return StepLoss(loss, thoughts, alignment, kl, stop)
+    return StepLoss(loss, thoughts, alignment, kl, stop, norms)
 
 
 @torch.no_grad()

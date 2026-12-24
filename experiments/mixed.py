@@ -17,8 +17,9 @@ stages = (
     Stage("mixed", layout, updates=1850),
 )
 learned = Arm("learned", stages, gate_lr=1e-4, max_gate=0.4, latent_grad_clip=1.0,
-              kl_weight=0.5, kl_temperature=2.0, stop_weight=0.2)
+              teacher_ce_weight=0.3, kl_weight=0.1, kl_temperature=2.0,
+              stop_weight=0.2, stop_lr=3e-4, rms_features=True)
 suite = Suite(task, (learned,), train_size=18000, validation_size=96, test_size=480,
               interval=100, patience=46, eval_batch_size=8, benchmark_size=0,
               lora_dropout=0.05, warmup=30,
-              validation_controls=("deleted", "shuffled"), max_minutes=180)
+              validation_controls=("deleted", "shuffled", "oracle", "oracle_shuffled"), max_minutes=180)

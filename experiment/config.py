@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from importlib import import_module
 
 from reasoning.layout import Layout
@@ -20,8 +20,16 @@ class Stage:
             raise ValueError("Invalid stage budget")
         if self.threshold is not None and not 0 <= self.threshold <= 1:
             raise ValueError("Threshold must be between zero and one")
-        if self.max_target_slots is not None and self.max_target_slots < 1:
-            raise ValueError("Max target slots must be positive")
+        if self.max_target_slots is not None and (
+            not self.layout.adaptive or not self.layout.min_slots <= self.max_target_slots <= self.layout.max_slots
+        ):
+            raise ValueError("Stage cap must fit the adaptive layout")
+
+    @property
+    def inference_layout(self):
+        if self.max_target_slots is None:
+            return self.layout
+        return replace(self.layout, max_slots=self.max_target_slots)
 
 
 @dataclass(frozen=True)
@@ -37,6 +45,9 @@ class Arm:
     kl_weight: float = 0.0
     kl_temperature: float = 2.0
     stop_weight: float = 0.0
+    teacher_ce_weight: float = 0.0
+    stop_lr: float | None = None
+    rms_features: bool = False
 
     def __post_init__(self):
         if self.gate_lr is not None and (self.gate_lr <= 0 or self.normalize):
@@ -45,14 +56,18 @@ class Arm:
             raise ValueError("Max gate must be in (0, 1]")
         if self.latent_grad_clip is not None and self.latent_grad_clip <= 0:
             raise ValueError("Latent gradient clip must be positive")
-        if self.alignment_weight < 0 or self.kl_weight < 0 or self.stop_weight < 0:
+        if self.stop_lr is not None and (self.stop_lr <= 0 or not self.stop_weight):
+            raise ValueError("A separate stop learning rate requires positive rate and halting loss")
+        if min(self.alignment_weight, self.kl_weight, self.stop_weight, self.teacher_ce_weight) < 0:
             raise ValueError("Loss weights must be nonnegative")
         if self.kl_temperature <= 0:
             raise ValueError("KL temperature must be positive")
-        if self.alignment_weight and self.kl_weight:
-            raise ValueError("Choose alignment or KL distillation, not both")
-        if (self.alignment_weight or self.kl_weight) and any(not s.layout.latents or s.layout.written_from is not None
-                                                             for s in self.stages):
+        answer_teacher = self.kl_weight or self.teacher_ce_weight
+        if self.alignment_weight and answer_teacher:
+            raise ValueError("Choose alignment or answer distillation")
+        if (self.alignment_weight or answer_teacher) and any(
+            not s.layout.latents or s.layout.written_from is not None for s in self.stages
+        ):
             raise ValueError("Distillation requires a fully latent student")
         if self.stop_weight and any(not s.layout.adaptive for s in self.stages):
             raise ValueError("Halting loss requires an adaptive layout")

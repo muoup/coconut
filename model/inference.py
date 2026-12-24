@@ -41,13 +41,15 @@ class Decoder:
         self.cache = output.cache
 
 
-def generate_adaptive(model, encoder, decoder, layout, limit, *, replacements=None, timed=False):
+def generate_adaptive(model, encoder, decoder, layout, limit, *, replacements=None, forced_slots=None, timed=False):
     count = decoder.hidden.size(0)
     dtype = decoder.hidden.dtype
     device = model.device
     boundary = model.embed(torch.tensor(encoder.boundary[0], device=device))
     pad = model.embed(torch.tensor(encoder.eos, device=device))
-    phase = ["think" if (replacements is None or len(replacements[i]) > 0) else "boundary" for i in range(count)]
+    if replacements is not None:
+        forced_slots = [len(row) for row in replacements]
+    phase = ["think" if forced_slots is None or forced_slots[i] else "boundary" for i in range(count)]
     thoughts = [[] for _ in range(count)]
     outputs = [[] for _ in range(count)]
     next_tokens = [encoder.eos] * count
@@ -81,9 +83,9 @@ def generate_adaptive(model, encoder, decoder, layout, limit, *, replacements=No
         decoder.advance(step[:, None])
 
         if thinking:
-            if replacements is not None:
+            if forced_slots is not None:
                 for i in thinking:
-                    if len(thoughts[i]) == len(replacements[i]):
+                    if len(thoughts[i]) == forced_slots[i]:
                         phase[i] = "boundary"
             else:
                 logits = (model.feedback.stop_logit(decoder.hidden[thinking]).tolist()
@@ -116,14 +118,19 @@ def generate_adaptive(model, encoder, decoder, layout, limit, *, replacements=No
 
 
 @torch.inference_mode()
-def generate(model, encoder, prompts, layout, limit, *, replacements=None, cached=True, timed=False):
+def generate(model, encoder, prompts, layout, limit, *, replacements=None, forced_slots=None, cached=True, timed=False):
+    if forced_slots is not None:
+        if not layout.adaptive or replacements is not None or len(forced_slots) != len(prompts):
+            raise ValueError("Provide one forced length per adaptive prompt without replacements")
+        if any(not isinstance(k, int) or not layout.min_slots <= k <= layout.max_slots for k in forced_slots):
+            raise ValueError("Invalid forced latent length")
     model.adapter.eval()
     ids = [torch.tensor(encoder.prompt(prompt), device=model.device) for prompt in prompts]
     decoder = Decoder(model, ids, cached)
     if layout.adaptive or isinstance(replacements, list):
         return generate_adaptive(model, encoder, decoder, layout, limit,
                                  replacements=replacements if isinstance(replacements, list) else None,
-                                 timed=timed)
+                                 forced_slots=forced_slots, timed=timed)
     thoughts = []
     for index in range(layout.latents):
         if replacements and index in replacements:

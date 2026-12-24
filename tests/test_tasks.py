@@ -38,11 +38,11 @@ class TaskTests(unittest.TestCase):
         for layout in [Layout(), Layout(4), Layout(4, pause=True)]:
             ids, labels = self.encoder.encode(Example("free form", "a response"), layout)
             self.assertEqual(ids.eq(LATENT).sum(), layout.latents)
-            self.assertEqual(labels[labels != -100].tolist(), self.encoder.tokens(" a response") + [2])
+            self.assertEqual(labels[labels != -100].tolist(), self.encoder.tokens("a response") + [2])
         example = Traversal().sample(Random(3))
         layout = Layout(1, 1)
         _, labels = self.encoder.encode(example, layout)
-        expected = layout.trace(example) + "</think> " + example.answer
+        expected = layout.trace(example) + "</think>" + example.answer
         self.assertEqual(labels[labels != -100].tolist(), self.encoder.tokens(expected) + [2])
 
     def test_restarted_trace_cannot_pass_recovery(self):
@@ -50,7 +50,7 @@ class TaskTests(unittest.TestCase):
         example = task.sample(Random(42))
         for hidden in (0, 1):
             trace = Layout(1, hidden).trace(example)
-            ids = self.encoder.tokens(trace + "</think> " + example.answer)
+            ids = self.encoder.tokens(trace + "</think>" + example.answer)
             complete = score(task, self.encoder, example, Layout(1, 1), ids + [2])
             self.assertTrue(complete["correct"])
             self.assertEqual(complete["recovery"], hidden == 1)

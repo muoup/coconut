@@ -45,7 +45,7 @@ class MuSiQueTests(unittest.TestCase):
         self.assertNotIn("Distractor", examples[-1].prompt)
         self.assertTrue(task.score(examples[-1], "The OLD York.")["correct"])
         with self.assertRaises(ValueError):
-            splits(task, 42, encoder=encoder, limit=5, **sizes)
+            splits(task, 42, encoder=encoder, limit=4, **sizes)
         with self.assertRaises(ValueError):
             splits(MuSiQue(max_prompt=10), 42, encoder=encoder, limit=6, **sizes)
 
@@ -59,9 +59,9 @@ class MuSiQueTests(unittest.TestCase):
         for i, example in enumerate(examples):
             single = encoder.batch([example], Layout(3), distill=True)
             torch.testing.assert_close(teacher_state(model, single)[0], target[i], atol=1e-5, rtol=1e-5)
-        step = training_loss(model, batch, 12)
+        step = training_loss(model, batch, 10)
         batch["input_ids"][batch["labels"].ne(-100)] = 7
-        changed = training_loss(model, batch, 12, cached=False).alignment
+        changed = training_loss(model, batch, 10, cached=False).alignment
         torch.testing.assert_close(changed, step.alignment, atol=1e-5, rtol=1e-5)
         self.assertTrue(step.alignment.requires_grad)
         self.assertGreater(step.ce.item(), 0)

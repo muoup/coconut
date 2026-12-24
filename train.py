@@ -68,6 +68,9 @@ def main():
             arm.setdefault("latent_grad_clip", None)
             arm.setdefault("alignment_weight", 0.0)
             arm.setdefault("kl_weight", 0.0)
+            arm.setdefault("teacher_ce_weight", 0.0)
+            arm.setdefault("stop_lr", None)
+            arm.setdefault("rms_features", False)
             arm.setdefault("kl_temperature", 2.0)
             arm.setdefault("stop_weight", 0.0)
             for stage in arm["stages"]:
@@ -98,7 +101,10 @@ def main():
                       arms=select(suite, args.arms, args.initialize),
                       initialize=str(args.initialize.resolve()) if args.initialize else None)
     base, encoder, revision = load_base(config["source"], args.device, config["revision"])
-    if not args.resume:
+    if args.resume:
+        encoder.answer_prefix = config.get("answer_prefix", " ")
+    else:
+        config["answer_prefix"] = encoder.answer_prefix
         config["revision"] = revision
         prepare(root, suite, config, encoder)
     deadline = math.inf

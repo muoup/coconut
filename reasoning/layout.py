@@ -41,19 +41,24 @@ class Layout:
             return ""
         return "".join(s.text for s in example.steps[self.written_from:])
 
-    def target_slots(self, example, encoder):
+    def required_slots(self, example, encoder):
         if not self.adaptive:
             return self.slots
         tokens = len(encoder.tokens(Layout(written_from=0).trace(example)))
         if not tokens:
             raise ValueError("Adaptive layout requires intermediate steps")
-        slots = math.ceil(tokens / self.compression)
-        return max(self.min_slots, min(self.max_slots, slots))
+        return max(self.min_slots, math.ceil(tokens / self.compression))
+
+    def target_slots(self, example, encoder):
+        if not self.adaptive:
+            return self.slots
+        return min(self.max_slots, self.required_slots(example, encoder))
 
 
 class Encoder:
     def __init__(self, tokenizer):
         self.tokenizer = tokenizer
+        self.answer_prefix = ""
         self.eos = tokenizer.eos_token_id
         self.boundary = self.tokens("</think>")
         self.pause = self.tokens(".")
@@ -70,7 +75,7 @@ class Encoder:
         )
 
     def answer(self, example):
-        return self.tokens(" " + example.answer) + [self.eos]
+        return self.tokens(self.answer_prefix + example.answer) + [self.eos]
 
     def encode(self, example, layout, *, slots=None):
         count = layout.target_slots(example, self) if slots is None else slots
