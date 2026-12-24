@@ -26,6 +26,7 @@ class CoconutTests(unittest.TestCase):
         params = [p for p in model.adapter.parameters() if p.requires_grad]
         for p in params:
             torch.nn.init.normal_(p, std=0.025)
+        model.adapter.double()
         for layout in (Layout(1, 1), Layout(4), Layout(16)):
             for scale in (None, 0.75):
                 model.feedback = Feedback(scale)
