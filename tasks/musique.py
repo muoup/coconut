@@ -30,6 +30,7 @@ class MuSiQue:
     max_prompt: int = 320
     max_bridge: int = 12
     distractors: int = 0
+    full_trace: bool = False
 
     def examples(self, split, seed, encoder, limit):
         rng = Random(seed)
@@ -55,8 +56,17 @@ class MuSiQue:
             context = "\n\n".join(p["title"] + "\n" + p["paragraph_text"] for p in supports)
             prompt = f"{context}\n\nGive only the short answer to this question.\n{row['question']}"
             step = Step(" " + bridge, bridge)
+            steps = (step,)
+            if self.full_trace:
+                first = hops[0]["question"].strip()
+                second = hops[1]["question"].strip().replace("#1", bridge)
+                if not first or not second:
+                    continue
+                steps = (Step(" " + first), step, Step(" " + second))
+                if len(encoder.tokens("".join(s.text for s in steps))) > 128:
+                    continue
             metadata = dict(key=row["question"].casefold().strip(), id=row["id"], aliases=aliases)
-            example = Example(prompt, answer, (step,), metadata)
+            example = Example(prompt, answer, steps, metadata)
             if len(encoder.answer(example)) > limit or len(encoder.tokens(step.text)) > self.max_bridge:
                 continue
             if len(encoder.prompt(prompt)) <= self.max_prompt:

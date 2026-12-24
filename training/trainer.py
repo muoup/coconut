@@ -5,7 +5,7 @@ import torch
 from torch.nn import functional as F
 
 from reasoning.coconut import diagnostics, teacher_logits, training_loss
-from reasoning.layout import IGNORE
+from reasoning.layout import IGNORE, LATENT
 
 
 @contextmanager
@@ -93,11 +93,16 @@ class Trainer:
 
     def step(self, batches, diagnose=False):
         self.model.adapter.train()
-        targets = sum(batch["labels"].ne(IGNORE).sum().item() for batch in batches)
+        written = "written_mask" in batches[0]
+        if any(("written_mask" in b) != written for b in batches):
+            raise ValueError("Accumulate one training stage per update")
+        written_targets = sum(b["written_mask"].sum().item() for b in batches) if written else 0
+        targets = sum(batch["labels"].ne(IGNORE).sum().item() for batch in batches) - written_targets
         examples = sum(len(batch["labels"]) for batch in batches)
         self.optimizer.zero_grad(set_to_none=True)
         total = 0
         answer_ce = 0
+        written_ce = 0
         teacher_ce = 0
         alignment_loss = 0
         kl_loss = 0
@@ -111,9 +116,13 @@ class Trainer:
                     teacher_ce += ce
                     total += self.teacher_ce_weight * ce
                 result = training_loss(self.model, batch, targets, cached=self.cached, teacher_scores=scores,
-                                       diagnose=diagnose, temperature=self.kl_temperature)
+                                       diagnose=diagnose, temperature=self.kl_temperature,
+                                       written_targets=written_targets)
                 loss = result.ce
                 answer_ce += result.ce.detach()
+                if result.written_ce is not None:
+                    written_ce += result.written_ce.detach()
+                    loss = loss + result.written_ce
                 if self.alignment_weight and result.alignment is not None:
                     distance = result.alignment.sum() / examples
                     alignment_loss += distance.detach()
@@ -137,13 +146,21 @@ class Trainer:
                     diagnose = False
         if self.teacher_ce_weight:
             metrics["teacher_ce"] = teacher_ce.item()
-        if self.alignment_weight or self.kl_weight or self.stop_weight or self.teacher_ce_weight:
+        if written:
+            hidden = sum(b["hidden_tokens"] for b in batches)
+            metrics.update(written_ce=written_ce.item(), written_targets=written_targets,
+                           hidden_fraction=hidden / sum(b["trace_tokens"] for b in batches))
+        elif self.stop_weight:
+            metrics["hidden_fraction"] = 1.0
+        if written or self.stop_weight:
+            metrics["mean_latent_slots"] = sum(b["input_ids"].eq(LATENT).sum().item() for b in batches) / examples
+        if written or self.alignment_weight or self.kl_weight or self.stop_weight or self.teacher_ce_weight:
             metrics["answer_ce"] = answer_ce.item()
         if self.alignment_weight:
             metrics["alignment_loss"] = alignment_loss.item()
         if self.kl_weight:
             metrics["kl_loss"] = kl_loss.item()
-        if self.stop_weight:
+        if self.stop_weight and not written:
             metrics["stop_loss"] = stop_loss.item()
         if self.scheduler is not None:
             metrics["lr"] = self.optimizer.param_groups[0]["lr"]

@@ -40,6 +40,8 @@ class MuSiQueTests(unittest.TestCase):
         examples = [Example.load(row) for rows in data.values() for row in rows]
         self.assertEqual(len({e.key for e in examples}), 7)
         self.assertEqual(examples[0].steps[0].state, "Ada")
+        expanded = next(MuSiQue(full_trace=True).examples("dev", 42, encoder, 6))
+        self.assertEqual([s.text for s in expanded.steps], [" Who?", " Ada", " Ada lives where?"])
         self.assertIn("dev question", examples[0].prompt)
         self.assertIn("train question", examples[-1].prompt)
         self.assertNotIn("Distractor", examples[-1].prompt)

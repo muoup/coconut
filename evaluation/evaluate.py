@@ -14,14 +14,7 @@ def answer_nll(model, encoder, examples, layout, states):
     batch = encoder.batch(examples, layout, slots=slots)
     ids = batch["input_ids"].to(model.device)
     mask = batch["attention_mask"].to(model.device)
-    embeddings = model.embed(ids.clamp_min(0))
-    if isinstance(states, list):
-        nonempty = [s for s in states if len(s)]
-        if nonempty:
-            embeddings[ids == LATENT] = torch.cat(nonempty, dim=0).to(embeddings.dtype)
-    elif states is not None:
-        embeddings[ids == LATENT] = states.flatten(0, 1)
-    hidden = model.backbone(inputs_embeds=embeddings, attention_mask=mask, use_cache=False).last_hidden_state
+    hidden = replay(model, ids, mask, states)
     lengths = torch.tensor([len(encoder.answer(e)) for e in examples], device=model.device)
     starts = mask.sum(1) - lengths
     after_start = torch.arange(ids.size(1), device=model.device) >= starts[:, None]
@@ -29,6 +22,17 @@ def answer_nll(model, encoder, examples, layout, states):
     logits = model.project(hidden[rows, cols - 1])
     losses = F.cross_entropy(logits.float(), ids[rows, cols], reduction="none")
     return losses.new_zeros(len(ids)).index_add_(0, rows, losses).tolist()
+
+
+def replay(model, ids, mask, states):
+    embeddings = model.embed(ids.clamp_min(0))
+    if isinstance(states, list):
+        nonempty = [s for s in states if len(s)]
+        if nonempty:
+            embeddings[ids == LATENT] = torch.cat(nonempty, dim=0).to(embeddings.dtype)
+    elif states is not None:
+        embeddings[ids == LATENT] = states.flatten(0, 1)
+    return model.backbone(inputs_embeds=embeddings, attention_mask=mask, use_cache=False).last_hidden_state
 
 
 def score(task, encoder, example, layout, tokens):

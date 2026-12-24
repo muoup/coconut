@@ -6,9 +6,11 @@ from time import perf_counter
 import torch
 
 from evaluation.benchmark import benchmark
+from evaluation.continuation import evaluate_continuations
 from evaluation.evaluate import evaluate
 from experiment.metrics import Recorder, environment, read_split, write_json
 from model.lfm3 import LFM3, load_feedback
+from reasoning.continuation import continuation_batch, continuations
 from reasoning.feedback import Feedback
 from training import checkpoint
 from training.curriculum import Progress, Sampler
@@ -75,8 +77,12 @@ class Run:
             examples = [e for e in examples if layout.target_slots(e, self.encoder) <= self.stage.max_target_slots]
             if not examples:
                 raise ValueError("No training examples match max_target_slots")
+        seed = self.suite.seed + 1 + self.progress.stage
+        if self.stage.prefix:
+            plans = continuations(examples, self.encoder, layout, self.stage.prefix, seed=self.suite.seed)
+            return Sampler(plans, seed, bucket=lambda p: p.slots)
         bucket = (lambda e: layout.target_slots(e, self.encoder)) if layout.adaptive else None
-        return Sampler(examples, self.suite.seed + 1 + self.progress.stage, bucket=bucket)
+        return Sampler(examples, seed, bucket=bucket)
 
     def teacher_mode(self):
         if self.arm.teacher_ce_weight:
@@ -93,16 +99,23 @@ class Run:
     def event(self, split, **kwargs):
         return dict(arm=self.arm.name, stage=self.stage.name, update=self.progress.update, split=split, **kwargs)
 
+    def evaluation(self, examples, controls):
+        stage = self.stage
+        suite = self.suite
+        if stage.prefix:
+            return evaluate_continuations(self.model, self.encoder, examples, stage, suite.eval_batch_size,
+                                          controls="shuffled" in controls)
+        return evaluate(self.model, self.encoder, suite.task, examples, stage.inference_layout, suite.limit,
+                        suite.eval_batch_size, teacher=self.teacher_mode(), controls=controls)
+
     def validate(self, stopping):
         suite = self.suite
         stage = self.stage
         examples = self.train[:stage.overfit] if stage.overfit else self.validation
         split = "overfit" if stage.overfit else "validation"
-        results = evaluate(self.model, self.encoder, suite.task, examples, stage.inference_layout, suite.limit,
-                           suite.eval_batch_size, teacher=self.teacher_mode(),
-                           controls=suite.validation_controls)
-        _, normal, rows = next(results)
-        self.recorder.record(self.event(split, condition="normal"), normal, rows)
+        results = self.evaluation(examples, suite.validation_controls)
+        condition, normal, rows = next(results)
+        self.recorder.record(self.event(split, condition=condition), normal, rows)
         while suite.validation_controls and not stopping():
             result = next(results, None)
             if result is None:
@@ -112,10 +125,13 @@ class Run:
         return normal
 
     def export(self, path, stage, update):
+        limit = self.suite.limit
+        if stage.prefix:
+            limit += stage.layout.max_slots * stage.layout.compression + 1
         self.model.export(path, stage.inference_layout, self.config["source"], self.config["revision"],
                           answer_prefix=self.encoder.answer_prefix,
                           experiment=self.config["experiment"], arm=self.arm.name, stage=stage.name,
-                          update=update, limit=self.suite.limit)
+                          update=update, limit=limit)
 
     def finish_stage(self, stage):
         suite = self.suite
@@ -127,7 +143,7 @@ class Run:
         self.export(self.path / stage.name, stage, self.best["update"])
         if not stage.overfit:
             event = dict(arm=self.arm.name, stage=stage.name, update=self.best["update"])
-            if stage.layout.latents and not suite.validation_controls:
+            if not stage.prefix and stage.layout.latents and not suite.validation_controls:
                 results = evaluate(self.model, self.encoder, suite.task, self.validation, stage.inference_layout,
                                    suite.limit, suite.eval_batch_size, controls=True, prefixes=True)
                 for condition, metrics, rows in results:
@@ -147,11 +163,9 @@ class Run:
 
     def preview(self):
         suite = self.suite
-        results = evaluate(self.model, self.encoder, suite.task, self.validation, self.stage.inference_layout,
-                           suite.limit, suite.eval_batch_size, controls=suite.preview_controls,
-                           teacher=self.teacher_mode())
+        results = self.evaluation(self.validation, suite.preview_controls)
         for condition, metrics, rows in results:
-            if condition == "normal" and self.progress.step % suite.interval == 0:
+            if condition in ("normal", "continuation") and self.progress.step % suite.interval == 0:
                 continue
             self.recorder.record(self.event("validation", condition=condition), metrics, rows)
         self.export(self.path / "preview", self.stage, self.progress.update)
@@ -160,10 +174,13 @@ class Run:
         suite = self.suite
         progress = self.progress
         start = perf_counter()
-        distill = self.distill_mode()
-        batches = [self.encoder.batch(self.sampler.draw(suite.batch_size), self.stage.layout,
-                                      distill=distill)
-                   for _ in range(suite.accumulation)]
+        batches = []
+        for _ in range(suite.accumulation):
+            rows = self.sampler.draw(suite.batch_size)
+            if self.stage.prefix:
+                batches.append(continuation_batch(self.encoder, rows))
+            else:
+                batches.append(self.encoder.batch(rows, self.stage.layout, distill=self.distill_mode()))
         progress.step += 1
         progress.update += 1
         progress.pending_validation = progress.step % suite.interval == 0 or progress.step == self.stage.updates
@@ -204,7 +221,8 @@ class Run:
                 save()
                 print(f"Checkpoint saved at update {progress.update} in {self.latest}", flush=True)
                 if budget and progress.update:
-                    self.export(self.path / "preview", self.stage, progress.update)
+                    trained = self.stage if progress.step else self.arm.stages[progress.stage - 1]
+                    self.export(self.path / "preview", trained, progress.update)
                 if not expired:
                     return "paused"
                 break

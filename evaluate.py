@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 
 from evaluation.benchmark import benchmark
+from evaluation.continuation import evaluate_continuations
 from evaluation.evaluate import evaluate
 from experiment.config import experiment
 from experiment.metrics import Recorder, read_split
@@ -28,8 +29,14 @@ def main():
     if args.output:
         args.output.mkdir(parents=True, exist_ok=False)
         recorder = Recorder(args.output)
-    results = evaluate(model, encoder, suite.task, examples, layout, settings["limit"],
-                       suite.eval_batch_size, controls=args.controls, prefixes=args.controls)
+    stage = next((s for arm in suite.arms if arm.name == settings["arm"]
+                  for s in arm.stages if s.name == settings["stage"]), None)
+    if stage and stage.prefix:
+        results = evaluate_continuations(model, encoder, examples, stage, suite.eval_batch_size,
+                                         controls=args.controls)
+    else:
+        results = evaluate(model, encoder, suite.task, examples, layout, settings["limit"],
+                           suite.eval_batch_size, controls=args.controls, prefixes=args.controls)
     for condition, metrics, rows in results:
         if args.output:
             recorder.record(dict(**event, condition=condition), metrics, rows)

@@ -6,10 +6,28 @@ This PyTorch playground trains LoRA adapters on `LiquidAI/LFM3-1.7B`. The first 
 
 1. Run `python -m experiment.bundle` from the repository root. The archive contains Python sources, tests and requirements.
 2. Open [colab.ipynb](colab.ipynb) on a GPU with native BF16. Run setup and upload `.local/coconut-source.zip`.
-3. Choose a new run name. The notebook defaults to the three-hour mixed experiment and stores runs under `MyDrive/coconut`. The timer starts after base model and dataset preparation. The limit is checked between optimizer updates. Allow time for the last validation, interventions and checkpoint write.
+3. Choose a new run name. The notebook defaults to the three-hour progressive experiment and stores runs under `MyDrive/coconut`. The timer starts after base model and dataset preparation. The limit is checked between optimizer updates. Allow time for the last validation, interventions and checkpoint write.
 4. Press the training cell’s stop button once to pause. Wait for `Checkpoint saved` and `Suite paused` before disconnecting. Rerun the training cell to continue. On a new VM upload the run's `source.zip`, remount Drive and use the same name. Run the final sync cell before disconnecting.
 
 The notebook retains Colab's CUDA build of PyTorch. Local versions are in [requirements.txt](requirements.txt).
+
+## Progressive Coconut
+
+[The progressive experiment](experiments/progressive.py) revisits 768 training questions across stages so each can appear in written, partial and fully latent form within the Colab budget. The pool contains 512 OpenThink, 192 MuSiQue and 64 traversal questions. Validation uses 96 separate questions and the reserved test split has 480. Start with `progressive-001` or another new directory. The existing `mixed` experiment is still available.
+
+- **Updates 1–100** train the written trace followed by the answer.
+- **101–200, 201–300 and 301–400** target hidden fractions of 10–35%, 30–65% and 60–90%. The sampler draws a reproducible fraction per example and uses the same random percentile across stages. The split snaps to the closest internal step boundary by token count. This leaves at least one step to write. A two-step trace has only one possible split.
+- **401–1,200** replace the entire trace and train the stop head. The budget ends after 180 cumulative minutes even if fewer updates finish.
+
+The model computes one latent slot per two removed tokens, rounded up and capped at 64. The first four stages add the mean loss on remaining written tokens and `</think>` to the mean loss on answer tokens and EOS. Each mean spans the whole optimizer update. No loss targets the hidden prefix. The final stage uses answer CE plus 0.2 × stop loss. The same adapter, gate, optimizer and cosine schedule continue across stages. There is no teacher or KL term.
+
+OpenThink retains the reasoning body up to 96 tokens, removes the final-answer footer and splits at sentence, line and selected clause boundaries. A derivation can contain its answer. MuSiQue supplies the first subquestion, the bridge answer and the second subquestion with the bridge inserted. Traversal uses its three intermediate letters. Different filtering and traces mean that comparisons to `mixed` are exploratory.
+
+### Reading progressive validation
+
+Through update 400 the continuation probe uses the midpoint of the stage's target range, snapped per question. The student gets the prompt and computes its own prefix vectors. The probe scores the remaining gold tokens with teacher forcing. `recovery` requires correct greedy predictions for every token of the first remaining step. `first_step_ce` averages each question's mean token loss on that step. `conditional_answer_nll` includes the gold suffix as context, so it can be optimistic. Compare intact and shuffled states at the same checkpoint. Positive `shuffle_first_step_increase` indicates harm on the fraction with a same-source, same-length donor.
+
+The first fully latent validation is at update 500. It uses normal generation and the four controls described below. Only normal accuracy selects the best full-stage adapter. Earlier stages select on recovery and export a written continuation with a fixed preview budget of 0, 6, 10 or 14 slots for prompt-only inference. The annotated probe in `evaluate.py` still uses per-example lengths.
 
 ## Mixed reasoning
 
@@ -46,6 +64,8 @@ A pause saves `learned/latest.pt` and inference weights in `learned/preview`. Th
 
 ```sh
 python -m unittest discover -s tests
+python train.py --experiment progressive --output runs/progressive-001 --device cuda
+python train.py --resume runs/progressive-001 --device cuda
 python train.py --experiment mixed --output runs/mixed-joint-001 --device cuda
 python train.py --resume runs/mixed-joint-001 --device cuda
 python train.py --experiment musique --output runs/musique-smoke --device cuda --minutes 5

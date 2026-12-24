@@ -1,6 +1,7 @@
 from dataclasses import dataclass, replace
 from importlib import import_module
 
+from reasoning.continuation import Prefix
 from reasoning.layout import Layout
 from tasks.task import Task
 
@@ -14,12 +15,17 @@ class Stage:
     metric: str = "accuracy"
     overfit: int = 0
     max_target_slots: int | None = None
+    prefix: Prefix | None = None
 
     def __post_init__(self):
         if self.updates < 1 or self.overfit < 0:
             raise ValueError("Invalid stage budget")
         if self.threshold is not None and not 0 <= self.threshold <= 1:
             raise ValueError("Threshold must be between zero and one")
+        if self.prefix and self.metric != "recovery":
+            raise ValueError("Continuation stages select checkpoints by recovery")
+        if self.prefix and (not self.layout.adaptive or self.prefix.preview_slots > self.layout.max_slots):
+            raise ValueError("Prefix training requires an adaptive budget")
         if self.max_target_slots is not None and (
             not self.layout.adaptive or not self.layout.min_slots <= self.max_target_slots <= self.layout.max_slots
         ):
@@ -27,6 +33,8 @@ class Stage:
 
     @property
     def inference_layout(self):
+        if self.prefix:
+            return Layout(self.prefix.preview_slots, written_from=0)
         if self.max_target_slots is None:
             return self.layout
         return replace(self.layout, max_slots=self.max_target_slots)
@@ -66,7 +74,7 @@ class Arm:
         if self.alignment_weight and answer_teacher:
             raise ValueError("Choose alignment or answer distillation")
         if (self.alignment_weight or answer_teacher) and any(
-            not s.layout.latents or s.layout.written_from is not None for s in self.stages
+            s.prefix or not s.layout.latents or s.layout.written_from is not None for s in self.stages
         ):
             raise ValueError("Distillation requires a fully latent student")
         if self.stop_weight and any(not s.layout.adaptive for s in self.stages):

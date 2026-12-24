@@ -17,6 +17,7 @@ class StepLoss:
     kl: torch.Tensor | None = None
     stop: torch.Tensor | None = None
     unclipped_norms: list[torch.Tensor] | None = None
+    written_ce: torch.Tensor | None = None
 
 
 def full_forward(backbone, embeddings, positions, attention_mask, feedback):
@@ -67,7 +68,7 @@ def halting_loss(model, hidden, positions):
 
 
 def training_loss(model, batch, targets, *, cached=True, diagnose=False, temperature=2.0,
-                  teacher_scores=None):
+                  teacher_scores=None, written_targets=0):
     teacher = teacher_state(model, batch) if "teacher_lengths" in batch else None
     if temperature is not None and teacher_scores is None and "teacher_labels" in batch:
         teacher_scores = teacher_logits(model, batch)
@@ -91,7 +92,16 @@ def training_loss(model, batch, targets, *, cached=True, diagnose=False, tempera
     rows, columns = labels.ne(IGNORE).nonzero(as_tuple=True)
     expected = labels[rows, columns].to(model.device)
     logits = model.project(hidden[rows.to(model.device), columns.to(model.device)])
-    loss = F.cross_entropy(logits.float(), expected, reduction="sum") / targets
+    written_ce = None
+    if "written_mask" in batch:
+        if not written_targets:
+            raise ValueError("Supply the written target count for continuation loss")
+        written = batch["written_mask"][:, 1:][rows, columns].to(model.device)
+        losses = F.cross_entropy(logits.float(), expected, reduction="none")
+        written_ce = (losses * written).sum() / written_targets
+        loss = (losses * ~written).sum() / targets
+    else:
+        loss = F.cross_entropy(logits.float(), expected, reduction="sum") / targets
     alignment = None
     if teacher is not None:
         boundary = labels.ne(IGNORE).long().argmax(dim=1).to(model.device)
@@ -103,9 +113,9 @@ def training_loss(model, batch, targets, *, cached=True, diagnose=False, tempera
         s_log_probs = F.log_softmax(logits.float() / temperature, dim=-1)
         kl = F.kl_div(s_log_probs, t_log_probs, log_target=True, reduction="sum") * (temperature ** 2) / targets
     stop = None
-    if model.feedback.stopper is not None and positions.size(1):
+    if written_ce is None and model.feedback.stopper is not None and positions.size(1):
         stop = halting_loss(model, hidden, positions)
-    return StepLoss(loss, thoughts, alignment, kl, stop, norms)
+    return StepLoss(loss, thoughts, alignment, kl, stop, norms, written_ce)
 
 
 @torch.no_grad()

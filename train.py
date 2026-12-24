@@ -62,6 +62,10 @@ def main():
         saved.setdefault("warmup", 0)
         if config["experiment"] == "musique":
             saved["task"].setdefault("distractors", 0)
+            saved["task"].setdefault("full_trace", False)
+        if config["experiment"] == "mixed":
+            for name in ("openthink", "musique"):
+                saved["task"]["sources"][name][0].setdefault("full_trace", False)
         for arm in saved["arms"]:
             arm.setdefault("gate_lr", None)
             arm.setdefault("max_gate", 0.4)
@@ -75,6 +79,7 @@ def main():
             arm.setdefault("stop_weight", 0.0)
             for stage in arm["stages"]:
                 stage.setdefault("max_target_slots", None)
+                stage.setdefault("prefix", None)
                 layout = stage["layout"]
                 layout.setdefault("compression", 0)
                 layout.setdefault("min_slots", 1)
